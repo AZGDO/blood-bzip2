@@ -1,0 +1,598 @@
+/// Comprehensive unit tests for blood-bzip2:
+/// CRC32, BitIO, RLE1, BWT+inverse BWT (incl. brute-force verification & pathological blocks),
+/// MTF+RUNA/RUNB, Huffman round-trip, multi-block, concatenated multi-stream, and corruption rejection.
+namespace blood_bzip2.tests
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Brute-force O(N^2 log N) circular BWT reference for verifying SA-IS on tricky small strings.
+@overflow(wrap)
+priv fn brute_bwt(block: [u8]) -> blood_bzip2.bwt.BwtResult {
+    let n: u64 = block.len()
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idxs.push(i)
+        i = i + 1u64
+    }
+    // Insertion sort of circular rotations
+    let a: u64 = 1u64
+    while a < n {
+        let key: u64 = idxs[a]
+        let b: u64 = a
+        while b > 0u64 {
+            let prev: u64 = idxs[b - 1u64]
+            // Compare rotation(key) < rotation(prev)
+            let less: bool = false
+            let d: u64 = 0u64
+            while d < n {
+                let c1: u8 = block[(key + d) % n]
+                let c2: u8 = block[(prev + d) % n]
+                if c1 != c2 {
+                    less = c1 < c2
+                    break
+                }
+                d = d + 1u64
+            }
+            if less {
+                idxs[b] = prev
+                b = b - 1u64
+            } else {
+                break
+            }
+        }
+        idxs[b] = key
+        a = a + 1u64
+    }
+
+    let last_col: Vec<u8> = Vec.with_capacity<u8>(n)
+    let orig_ptr: u32 = 0u32
+    let k: u64 = 0u64
+    while k < n {
+        let p: u64 = idxs[k]
+        if p == 0u64 {
+            orig_ptr = k.to_u32()
+            last_col.push(block[n - 1u64])
+        } else {
+            last_col.push(block[p - 1u64])
+        }
+        k = k + 1u64
+    }
+    blood_bzip2.bwt.BwtResult { last_col, orig_ptr }
+}
+
+test "crc32_known_vectors_and_combine" {
+    // Check polynomial entry 1 == 0x04C11DB7
+    assert blood_bzip2.crc32.CRC32_TABLE[1u64] == 0x04c11db7u32
+    // Empty input -> 0x00000000
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert blood_bzip2.crc32.crc32_bytes(empty) == 0u32
+    // Standard MPEG-2/bzip2 MSB-first CRC32 of "123456789" (with final XOR 0xFFFFFFFF):
+    // Bzip2 CRC32("123456789") = 0xFC891918
+    assert blood_bzip2.crc32.crc32_bytes(b"123456789") == 0xfc891918u32
+    // Incremental byte-by-byte and repeat must match bulk
+    let c = blood_bzip2.crc32.Crc32.new()
+    c.update_bytes(b"1234")
+    c.update_byte(0x35u8)
+    c.update_bytes(b"6789")
+    assert c.finalize() == 0xfc891918u32
+
+    let c2 = blood_bzip2.crc32.Crc32.new()
+    c2.update_repeat(0x41u8, 10u64)
+    assert c2.finalize() == blood_bzip2.crc32.crc32_bytes(b"AAAAAAAAAA")
+
+    // Combined stream CRC rotation
+    let comb: u32 = 0u32
+    comb = blood_bzip2.crc32.combine_crc(comb, 0x80000001u32)
+    assert comb == 0x80000001u32
+    comb = blood_bzip2.crc32.combine_crc(comb, 0x00000002u32)
+    // rotl(0x80000001, 1) = 0x00000003; 0x00000003 ^ 0x00000002 = 0x00000001
+    assert comb == 0x00000001u32
+}
+
+test "bitio_roundtrip_and_alignment" {
+    let bw = blood_bzip2.bitio.BitWriter.new()
+    bw.write_bits(1u32, 1u32)
+    bw.write_bits(3u32, 5u32)
+    bw.write_bits(7u32, 0x5au32)
+    bw.write_bits(17u32, 0x1abcdu32)
+    bw.write_bits(32u32, 0xdeadbeefu32)
+    bw.write_bits(5u32, 0x15u32)
+    bw.flush()
+    // Second aligned chunk to test align_byte preservation
+    bw.write_u8(0x42u8)
+    bw.write_u8(0x5au8)
+    let raw = bw.finish()
+
+    let br = blood_bzip2.bitio.BitReader.new()
+    assert br.read_bits(raw, 1u32) == .Some(1u32)
+    assert br.read_bits(raw, 3u32) == .Some(5u32)
+    assert br.read_bits(raw, 7u32) == .Some(0x5au32)
+    assert br.read_bits(raw, 17u32) == .Some(0x1abcdu32)
+    assert br.read_bits(raw, 32u32) == .Some(0xdeadbeefu32)
+    assert br.read_bits(raw, 5u32) == .Some(0x15u32)
+    br.align_byte()
+    assert br.read_bits(raw, 8u32) == .Some(0x42u32)
+    assert br.read_bits(raw, 8u32) == .Some(0x5au32)
+    assert br.is_eof(raw)
+    assert br.read_bits(raw, 1u32) == .None
+}
+
+test "rle1_edge_cases" {
+    // Runs of length 1, 2, 3, 4, 5, 255, 256, 260, 1000
+    let cases: Vec<u64> = [1u64, 2u64, 3u64, 4u64, 5u64, 254u64, 255u64, 256u64, 259u64, 260u64, 1000u64]
+    let ci: u64 = 0u64
+    while ci < cases.len() {
+        let len: u64 = cases[ci]
+        let src: Vec<u8> = Vec.filled<u8>(len, 0x41u8)
+        let enc = blood_bzip2.bwt.rle1_encode(src)
+        let dec = blood_bzip2.bwt.rle1_decode(enc)
+        assert bytes_eq(src, dec)
+        ci = ci + 1u64
+    }
+
+    // Verify exact bzip2 RLE1 wire encoding: 4 A's -> AAAA\0, 255 A's -> AAAA\xfb, 256 A's -> AAAA\xfbA
+    let four = blood_bzip2.bwt.rle1_encode(b"AAAA")
+    assert four.len() == 5u64
+    assert four[4u64] == 0u8
+
+    let run255: Vec<u8> = Vec.filled<u8>(255u64, 0x42u8)
+    let enc255 = blood_bzip2.bwt.rle1_encode(run255)
+    assert enc255.len() == 5u64
+    assert enc255[4u64] == 251u8
+
+    let run256: Vec<u8> = Vec.filled<u8>(256u64, 0x42u8)
+    let enc256 = blood_bzip2.bwt.rle1_encode(run256)
+    assert enc256.len() == 6u64
+    assert enc256[4u64] == 251u8
+    assert enc256[5u64] == 0x42u8
+}
+
+test "bwt_matches_bruteforce_and_inverts" {
+    let samples: Vec<str> = [
+        "a",
+        "aa",
+        "ab",
+        "ba",
+        "aba",
+        "abaa",
+        "abab",
+        "banana",
+        "mississippi",
+        "abracadabra",
+        "aaaaa",
+        "ababababab",
+        "abcabcabc",
+        "the quick brown fox jumps over the lazy dog",
+    ]
+    assert samples.len() == 14u64
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let s: [u8] = samples[i]
+        let fast = blood_bzip2.bwt.forward_bwt(s)
+        let ref_bwt = brute_bwt(s)
+        // Last column must match brute-force rotation sort identically
+        assert bytes_eq(fast.last_col, ref_bwt.last_col)
+        // Inverse BWT must recover the exact original string
+        let .Some(inv) = blood_bzip2.bwt.inverse_bwt_raw(fast.last_col, fast.orig_ptr) else {
+            assert false
+            return
+        }
+        assert bytes_eq(s, inv)
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(seed: u64) -> u64 {
+    seed * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "bwt_pseudorandom_and_pathological_blocks" {
+    // Verify 64 pseudo-random binary strings (sizes 1..128) against brute-force reference
+    let seed: u64 = 0x9e3779b97f4a7c15u64
+    let t: u64 = 0u64
+    while t < 64u64 {
+        let len: u64 = (t * 2u64) + 1u64
+        let alph: u64 = (t % 5u64) + 2u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let j: u64 = 0u64
+        while j < len {
+            seed = lcg_next(seed)
+            let b: u8 = ((seed >> 33u64) % alph).to_u8()
+            buf.push(b)
+            j = j + 1u64
+        }
+        let res = blood_bzip2.bwt.forward_bwt(buf)
+        let ref_bwt = brute_bwt(buf)
+        assert bytes_eq(res.last_col, ref_bwt.last_col)
+        let .Some(inv) = blood_bzip2.bwt.inverse_bwt_raw(res.last_col, res.orig_ptr) else {
+            assert false
+            return
+        }
+        assert bytes_eq(buf, inv)
+        t = t + 1u64
+    }
+
+    // Pathological 50,000-byte all-same-byte block (must complete linearly, zero O(N^2) blowup!)
+    let same: Vec<u8> = Vec.filled<u8>(50_000u64, 0x5au8)
+    let res_same = blood_bzip2.bwt.forward_bwt(same)
+    let .Some(inv_same) = blood_bzip2.bwt.inverse_bwt_raw(res_same.last_col, res_same.orig_ptr) else {
+        assert false
+        return
+    }
+    assert bytes_eq(same, inv_same)
+
+    // Pathological 50,000-byte repeating 3-byte pattern
+    let rep: Vec<u8> = Vec.with_capacity<u8>(50_000u64)
+    let k: u64 = 0u64
+    while k < 50_000u64 {
+        rep.push((k % 3u64).to_u8())
+        k = k + 1u64
+    }
+    let res_rep = blood_bzip2.bwt.forward_bwt(rep)
+    let .Some(inv_rep) = blood_bzip2.bwt.inverse_bwt_raw(res_rep.last_col, res_rep.orig_ptr) else {
+        assert false
+        return
+    }
+    assert bytes_eq(rep, inv_rep)
+}
+
+test "mtf_rle2_runa_runb_encoding" {
+    // 1..=8 consecutive identical bytes -> check exact bijective base-2 RUNA/RUNB sequences
+    // 1 -> [RUNA, EOB]
+    let e1 = blood_bzip2.huffman.mtf_rle2_encode(b"A")
+    assert e1.syms.len() == 2u64
+    assert e1.syms[0u64] == 0u16
+    assert e1.syms[1u64] == 2u16 // EOB for n_in_use=1
+
+    // 2 -> [RUNB, EOB]
+    let e2 = blood_bzip2.huffman.mtf_rle2_encode(b"AA")
+    assert e2.syms.len() == 2u64
+    assert e2.syms[0u64] == 1u16
+
+    // 5 -> [RUNA, RUNB, EOB] (1 + 4 = 5)
+    let e5 = blood_bzip2.huffman.mtf_rle2_encode(b"AAAAA")
+    assert e5.syms.len() == 3u64
+    assert e5.syms[0u64] == 0u16
+    assert e5.syms[1u64] == 1u16
+    assert e5.syms[2u64] == 2u16
+}
+
+test "huffman_code_lengths_and_decode_roundtrip" {
+    let freq: [u32; 258] = [0u32; 258]
+    freq[0u64] = 500u32
+    freq[1u64] = 250u32
+    freq[2u64] = 100u32
+    freq[3u64] = 50u32
+    freq[4u64] = 10u32
+    freq[5u64] = 1u32
+    let alpha: u64 = 6u64
+    let lens = blood_bzip2.huffman.hb_make_code_lengths(freq, alpha, 17u32)
+    let codes = blood_bzip2.huffman.hb_assign_codes(lens, alpha)
+    let .Some(tbl) = blood_bzip2.huffman.build_decode_table(lens, alpha) else {
+        assert false
+        return
+    }
+
+    let bw = blood_bzip2.bitio.BitWriter.new()
+    let seq: Vec<u64> = [0u64, 1u64, 5u64, 2u64, 4u64, 3u64, 0u64, 0u64, 5u64, 1u64]
+    let i: u64 = 0u64
+    while i < seq.len() {
+        let s: u64 = seq[i]
+        bw.write_bits(lens[s].to_u32(), codes[s])
+        i = i + 1u64
+    }
+    let raw = bw.finish()
+
+    let br = blood_bzip2.bitio.BitReader.new()
+    assert seq.len() == 10u64
+    let j: u64 = 0u64
+    while j < seq.len() {
+        let got = blood_bzip2.huffman.decode_symbol(tbl, mut br, raw)
+        assert got == .Sym(seq[j].to_u32())
+        j = j + 1u64
+    }
+}
+
+test "bzip2_empty_tiny_and_rle_roundtrip" {
+    // Empty stream
+    let empty: Vec<u8> = Vec.new<u8>()
+    let c_empty = blood_bzip2.compress(empty, 9u8)
+    assert c_empty.len() == 14u64 // BZh9 + 6B EOS magic + 4B CRC(0)
+    let .Ok(d_empty) = blood_bzip2.decompress(c_empty) else {
+        assert false
+        return
+    }
+    assert d_empty.is_empty()
+
+    // Single byte
+    let c1 = blood_bzip2.compress(b"X", 1u8)
+    let .Ok(d1) = blood_bzip2.decompress(c1) else {
+        assert false
+        return
+    }
+    assert bytes_eq(b"X", d1)
+
+    // RLE1 boundary lengths: 4, 255, 256, 260, 1000 identical bytes
+    let run_lens: Vec<u64> = [4u64, 255u64, 256u64, 260u64, 1000u64]
+    let ri: u64 = 0u64
+    while ri < run_lens.len() {
+        let buf: Vec<u8> = Vec.filled<u8>(run_lens[ri], 0x71u8)
+        let comp = blood_bzip2.compress(buf, 5u8)
+        let .Ok(dec) = blood_bzip2.decompress(comp) else {
+            assert false
+            return
+        }
+        assert bytes_eq(buf, dec)
+        ri = ri + 1u64
+    }
+}
+
+test "bzip2_multiblock_and_concatenated_streams" {
+    // 250KB pseudo-random + structured payload compressed at level 1 (100KB blocks -> >= 3 blocks!)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(250_000u64)
+    let seed: u64 = 0x123456789abcdef0u64
+    let i: u64 = 0u64
+    while i < 250_000u64 {
+        seed = lcg_next(seed)
+        let b: u8 = if (i % 7u64) < 3u64 {
+            (0x61u64 + (i % 26u64)).to_u8()
+        } else {
+            ((seed >> 40u64) & 0xffu64).to_u8()
+        }
+        payload.push(b)
+        i = i + 1u64
+    }
+
+    let comp = blood_bzip2.compress(payload, 1u8)
+    let .Ok(dec) = blood_bzip2.decompress(comp) else {
+        assert false
+        return
+    }
+    assert bytes_eq(payload, dec)
+
+    // Concatenated multi-stream .bz2 (stream1 + empty stream + stream2)
+    let s1 = blood_bzip2.compress(b"first stream payload! ", 1u8)
+    let empty: Vec<u8> = Vec.new<u8>()
+    let s_empty = blood_bzip2.compress(empty, 5u8)
+    let s2 = blood_bzip2.compress(b"second stream payload!", 9u8)
+
+    let concat = std.bytes.Bytes.new()
+    concat.push_bytes(s1)
+    concat.push_bytes(s_empty)
+    concat.push_bytes(s2)
+
+    let .Ok(dec_cat) = blood_bzip2.decompress(concat.view_of()) else {
+        assert false
+        return
+    }
+    assert bytes_eq(b"first stream payload! second stream payload!", dec_cat)
+}
+
+test "bzip2_rejects_corrupt_header_truncated_and_bad_crc" {
+    // Bad magic header
+    let bad_hdr = blood_bzip2.decompress(b"GZh9xxxx")
+    assert bad_hdr.is_err()
+
+    // Bad block size digit ('0' or 'a')
+    let bad_lvl = blood_bzip2.decompress(b"BZh01234567890")
+    assert bad_lvl.is_err()
+
+    // Empty input is invalid
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert blood_bzip2.decompress(empty).is_err()
+
+    // Valid compressed stream
+    let valid = blood_bzip2.compress(b"The quick brown fox jumps over the lazy dog! 0123456789", 1u8)
+
+    // Truncated stream must fail
+    let trunc = valid.view_of()[0u64..(valid.len() - 3u64)]
+    assert blood_bzip2.decompress(trunc).is_err()
+
+    // Corrupted block CRC byte (bytes 10..13 sit directly in block CRC field: 4B hdr + 6B block magic = offset 10)
+    let bad_bcrc = valid.clone()
+    bad_bcrc[11u64] = bad_bcrc[11u64] ^ 0x01u8
+    let r_bcrc = blood_bzip2.decompress(bad_bcrc)
+    assert r_bcrc.is_err()
+
+    // Corrupted combined stream CRC (last 4 bytes before padding)
+    let bad_scrc = valid.clone()
+    let last_idx: u64 = bad_scrc.len() - 1u64
+    bad_scrc[last_idx] = bad_scrc[last_idx] ^ 0x80u8
+    let r_scrc = blood_bzip2.decompress(bad_scrc)
+    assert r_scrc.is_err()
+
+    // Trailing non-bzip2 garbage after valid stream must fail
+    let garbage = std.bytes.Bytes.new()
+    garbage.push_bytes(valid)
+    garbage.push_bytes(b"GARBAGE")
+    assert blood_bzip2.decompress(garbage.view_of()).is_err()
+}
+
+test "bwt_legacy_randomised_block_decoding" {
+    // Build a genuine legacy bzip2 0.9.0 blockRandomised=1 bitstream (2000 bytes -> exercises BZ2_RNUMS[0..4])
+    let orig: Vec<u8> = Vec.with_capacity<u8>(2000u64)
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        orig.push((0x30u64 + (i % 64u64)).to_u8())
+        i = i + 1u64
+    }
+    let crc = blood_bzip2.crc32.crc32_bytes(orig)
+    let rle = blood_bzip2.bwt.rle1_encode(orig)
+
+    // Apply forward BZ2_RNUMS randomization XOR before BWT
+    let rand_block: Vec<u8> = rle.clone()
+    let r_n_to_go: u32 = 0u32
+    let r_t_pos: u64 = 0u64
+    let k: u64 = 0u64
+    while k < rand_block.len() {
+        if r_n_to_go == 0u32 {
+            r_n_to_go = blood_bzip2.bwt.BZ2_RNUMS[r_t_pos].to_u32()
+            r_t_pos = (r_t_pos + 1u64) & 511u64
+        }
+        r_n_to_go = r_n_to_go - 1u32
+        if r_n_to_go == 1u32 {
+            rand_block[k] = rand_block[k] ^ 1u8
+        }
+        k = k + 1u64
+    }
+
+    let bwt_res = blood_bzip2.bwt.forward_bwt(rand_block)
+    let mtf = blood_bzip2.huffman.mtf_rle2_encode(bwt_res.last_col)
+
+    let bw = blood_bzip2.bitio.BitWriter.new()
+    bw.write_u8(0x42u8) // B
+    bw.write_u8(0x5au8) // Z
+    bw.write_u8(0x68u8) // h
+    bw.write_u8(0x31u8) // 1
+    bw.write_u48(0x314159u32, 0x265359u32)
+    bw.write_u32(crc)
+    bw.write_bit(1u32) // blockRandomised = 1
+    bw.write_u24(bwt_res.orig_ptr)
+    blood_bzip2.huffman.encode_mtf_block(mut bw, mtf)
+    bw.write_u48(0x177245u32, 0x385090u32)
+    bw.write_u32(crc)
+    let stream = bw.finish()
+
+    let dec_res = blood_bzip2.decompress(stream)
+    assert dec_res.is_ok()
+    let .Ok(decoded) = dec_res else {
+        assert false
+        return
+    }
+    assert bytes_eq(orig, decoded)
+}
+
+test "huffman_rejects_invalid_and_oversubscribed_tables" {
+    // Oversubscribed: three 1-bit codes (Kraft sum = 3/2 > 1)
+    let over: [u8; 258] = [0u8; 258]
+    over[0u64] = 1u8
+    over[1u64] = 1u8
+    over[2u64] = 1u8
+    assert blood_bzip2.huffman.build_decode_table(over, 3u64).is_none()
+
+    // Code length > 20 must be rejected
+    let toolong: [u8; 258] = [0u8; 258]
+    toolong[0u64] = 21u8
+    toolong[1u64] = 1u8
+    assert blood_bzip2.huffman.build_decode_table(toolong, 2u64).is_none()
+
+    // Code length 0 must be rejected
+    let zero_len: [u8; 258] = [0u8; 258]
+    zero_len[0u64] = 0u8
+    zero_len[1u64] = 1u8
+    assert blood_bzip2.huffman.build_decode_table(zero_len, 2u64).is_none()
+}
+
+test "bzip2_all_256_bytes_and_levels_1_to_9" {
+    // Exercise all 256 byte values (0x00..=0xFF) repeated 8 times -> tests full 16x16 in_use bitmap
+    let payload: Vec<u8> = Vec.with_capacity<u8>(2048u64)
+    let r: u64 = 0u64
+    while r < 8u64 {
+        let b: u64 = 0u64
+        while b < 256u64 {
+            payload.push(b.to_u8())
+            b = b + 1u64
+        }
+        r = r + 1u64
+    }
+
+    let levels: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 99u8]
+    assert levels.len() == 11u64
+    let i: u64 = 0u64
+    while i < levels.len() {
+        let comp = blood_bzip2.compress(payload, levels[i])
+        let expected_digit: u8 = if levels[i] < 1u8 {
+            0x31u8
+        } else if levels[i] > 9u8 {
+            0x39u8
+        } else {
+            0x30u8 + levels[i]
+        }
+        assert comp[3u64] == expected_digit
+        let .Ok(dec) = blood_bzip2.decompress(comp) else {
+            assert false
+            return
+        }
+        assert bytes_eq(payload, dec)
+        i = i + 1u64
+    }
+}
+
+test "bzip2_rejects_bad_orig_ptr_and_block_magic" {
+    // Bad block magic after valid BZh9 header
+    let bw = blood_bzip2.bitio.BitWriter.new()
+    bw.write_u8(0x42u8)
+    bw.write_u8(0x5au8)
+    bw.write_u8(0x68u8)
+    bw.write_u8(0x39u8)
+    bw.write_u48(0x112233u32, 0x445566u32)
+    bw.write_u32(0u32)
+    let bad_magic = bw.finish()
+    assert blood_bzip2.decompress(bad_magic).is_err()
+
+    // Corrupt orig_ptr field (starts at bit 4*8 + 48 + 32 + 1 = bit 113 -> bytes 14..17)
+    let valid = blood_bzip2.compress(b"hello world", 1u8)
+    let bad_ptr = valid.clone()
+    bad_ptr[14u64] = bad_ptr[14u64] ^ 0x7fu8
+    assert blood_bzip2.decompress(bad_ptr).is_err()
+}
+
+test "cli_file_compress_test_decompress_keep_force" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-bzip2-cli-")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let dir: str = tmp.path().clone()
+        let src_path: str = std.path.join(dir, "sample.txt")
+        let bz2_path: str = std.path.join(dir, "sample.txt.bz2")
+
+        let content: Vec<u8> = std.bytes.of_str("Pure-Blood bzip2 CLI integration test payload! AAAAAAAAAA\n")
+        std.sys.Fs.write(src_path, content)?
+
+        // Compress with -k (keep original) and -1
+        let rc1 = blood_bzip2.run_cli(["-k1", src_path.clone()])
+        assert rc1 == 0u8
+        assert std.sys.Fs.exists(src_path)?
+        assert std.sys.Fs.exists(bz2_path)?
+
+        // Test integrity with -t
+        let rc_test = blood_bzip2.run_cli(["-t", bz2_path.clone()])
+        assert rc_test == 0u8
+
+        // Without -f, decompressing when target already exists must fail cleanly
+        let rc_no_force = blood_bzip2.run_cli(["-dk", bz2_path.clone()])
+        assert rc_no_force != 0u8
+
+        // With -df, overwrite existing target and remove .bz2
+        let rc_force = blood_bzip2.run_cli(["-df", bz2_path.clone()])
+        assert rc_force == 0u8
+        assert !std.sys.Fs.exists(bz2_path)?
+        let restored = std.sys.Fs.read(src_path)?
+        assert bytes_eq(content, restored)
+
+        // Corrupt file must fail -t with exit code 2
+        let corrupt_path: str = std.path.join(dir, "corrupt.bz2")
+        let comp = blood_bzip2.compress(content, 1u8)
+        let last_i: u64 = comp.len() - 1u64
+        comp[last_i] = comp[last_i] ^ 0xffu8
+        std.sys.Fs.write(corrupt_path, comp)?
+        let rc_bad = blood_bzip2.run_cli(["-t", corrupt_path])
+        assert rc_bad == 2u8
+    }
+}

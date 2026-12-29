@@ -1,0 +1,458 @@
+/// High-level Bzip2 compressor and decompressor (multi-block, concatenated multi-stream,
+/// block + combined CRC-32 verification, and strict corruption/bounds rejection).
+namespace blood_bzip2
+
+@derive(Eq, Show)
+pub enum Bz2Error {
+    InvalidHeader(str),
+    UnexpectedEof(str),
+    DataError(str),
+    BlockCrcMismatch { expected: u32, actual: u32 },
+    StreamCrcMismatch { expected: u32, actual: u32 },
+}
+
+pub fn Bz2Error.message(e: Bz2Error) -> str {
+    match e {
+        .InvalidHeader(msg) => "invalid bzip2 header: $msg",
+        .UnexpectedEof(msg) => "unexpected EOF: $msg",
+        .DataError(msg) => "corrupt bzip2 data: $msg",
+        .BlockCrcMismatch { expected, actual } => "block CRC mismatch (expected $expected, got $actual)",
+        .StreamCrcMismatch { expected, actual } => "stream CRC mismatch (expected $expected, got $actual)",
+    }
+}
+
+priv const BLOCK_MAGIC_HI: u32 = 0x314159u32
+priv const BLOCK_MAGIC_LO: u32 = 0x265359u32
+priv const EOS_MAGIC_HI: u32 = 0x177245u32
+priv const EOS_MAGIC_LO: u32 = 0x385090u32
+
+/// Compress `data` into a standard Bzip2 stream at compression level `1..=9`
+/// (out-of-range levels clamp cleanly to `1..=9`). Supports multi-block inputs > `level * 100_000`.
+@overflow(wrap)
+pub fn compress(data: [u8], level: u8) -> Vec<u8> {
+    let lvl: u8 = if level < 1u8 {
+        1u8
+    } else if level > 9u8 {
+        9u8
+    } else {
+        level
+    }
+    let block_limit: u64 = lvl.to_u64() * 100_000u64 - 20u64
+
+    let bw = blood_bzip2.bitio.BitWriter.with_capacity(data.len() / 2u64 + 64u64)
+
+    // Stream header: "BZh" + ('0' + level)
+    bw.write_u8(0x42u8) // 'B'
+    bw.write_u8(0x5au8) // 'Z'
+    bw.write_u8(0x68u8) // 'h'
+    bw.write_u8(0x30u8 + lvl)
+
+    let combined_crc: u32 = 0u32
+    let block = std.bytes.Bytes.with_capacity(lvl.to_u64() * 100_000u64)
+    let block_crc = blood_bzip2.crc32.Crc32.new()
+    let run_ch: u8 = 0u8
+    let run_len: u32 = 0u32
+
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        let b: u8 = data[i]
+        if run_len == 0u32 {
+            run_ch = b
+            run_len = 1u32
+            block_crc.update_byte(b)
+        } else if b == run_ch && run_len < 255u32 {
+            run_len = run_len + 1u32
+            block_crc.update_byte(b)
+        } else {
+            blood_bzip2.bwt.flush_rle1_run(mut block, run_ch, run_len)
+            run_len = 0u32
+
+            if block.len() >= block_limit {
+                let bcrc: u32 = block_crc.finalize()
+                emit_block(mut bw, block.view_of(), bcrc)
+                combined_crc = blood_bzip2.crc32.combine_crc(combined_crc, bcrc)
+                block.clear()
+                block_crc = blood_bzip2.crc32.Crc32.new()
+            }
+
+            run_ch = b
+            run_len = 1u32
+            block_crc.update_byte(b)
+        }
+        i = i + 1u64
+    }
+
+    if run_len > 0u32 {
+        blood_bzip2.bwt.flush_rle1_run(mut block, run_ch, run_len)
+    }
+    if block.len() > 0u64 {
+        let bcrc: u32 = block_crc.finalize()
+        emit_block(mut bw, block.view_of(), bcrc)
+        combined_crc = blood_bzip2.crc32.combine_crc(combined_crc, bcrc)
+    }
+
+    // End-of-stream magic 0x177245385090 + 32-bit combined CRC
+    bw.write_u48(EOS_MAGIC_HI, EOS_MAGIC_LO)
+    bw.write_u32(combined_crc)
+    bw.finish()
+}
+
+priv fn emit_block(mut bw: blood_bzip2.bitio.BitWriter, rle_block: [u8], block_crc: u32) {
+    let bwt_res = blood_bzip2.bwt.forward_bwt(rle_block)
+    let mtf = blood_bzip2.huffman.mtf_rle2_encode(bwt_res.last_col)
+
+    // Block header: 0x314159265359 + 32-bit block CRC + 1-bit randomised(0) + 24-bit orig_ptr
+    bw.write_u48(BLOCK_MAGIC_HI, BLOCK_MAGIC_LO)
+    bw.write_u32(block_crc)
+    bw.write_bit(0u32)
+    bw.write_u24(bwt_res.orig_ptr)
+
+    blood_bzip2.huffman.encode_mtf_block(mut bw, mtf)
+}
+
+/// Decompress one or more concatenated Bzip2 streams with full block & combined CRC verification.
+@overflow(wrap)
+pub fn decompress(data: [u8]) -> Result<Vec<u8>, Bz2Error> {
+    if data.len() < 4u64 {
+        return .Err(.InvalidHeader("input shorter than 4-byte BZh header"))
+    }
+
+    let br = blood_bzip2.bitio.BitReader.new()
+    let out = std.bytes.Bytes.with_capacity(data.len() * 3u64)
+
+    while !br.is_eof(data) {
+        let res = decompress_single_stream(mut br, data, mut out)
+        match res {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        br.align_byte()
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+@overflow(wrap)
+priv fn decompress_single_stream(
+    mut br: blood_bzip2.bitio.BitReader,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<(), Bz2Error> {
+    let .Some(b0) = br.read_bits(data, 8u32) else {
+        return .Err(.UnexpectedEof("stream magic byte 0"))
+    }
+    let .Some(b1) = br.read_bits(data, 8u32) else {
+        return .Err(.UnexpectedEof("stream magic byte 1"))
+    }
+    let .Some(b2) = br.read_bits(data, 8u32) else {
+        return .Err(.UnexpectedEof("stream magic byte 2"))
+    }
+    let .Some(b3) = br.read_bits(data, 8u32) else {
+        return .Err(.UnexpectedEof("stream block size digit"))
+    }
+
+    if b0 != 0x42u32 || b1 != 0x5au32 || b2 != 0x68u32 {
+        return .Err(.InvalidHeader("missing BZh signature"))
+    }
+    if b3 < 0x31u32 || b3 > 0x39u32 {
+        return .Err(.InvalidHeader("block size level must be '1'..'9'"))
+    }
+
+    let max_block_size: u64 = (b3 - 0x30u32).to_u64() * 100_000u64
+    let combined_crc: u32 = 0u32
+
+    while true {
+        let .Some(m_hi) = br.read_bits(data, 24u32) else {
+            return .Err(.UnexpectedEof("block/stream magic high"))
+        }
+        let .Some(m_lo) = br.read_bits(data, 24u32) else {
+            return .Err(.UnexpectedEof("block/stream magic low"))
+        }
+
+        if m_hi == EOS_MAGIC_HI && m_lo == EOS_MAGIC_LO {
+            let .Some(stored_combined) = br.read_bits(data, 32u32) else {
+                return .Err(.UnexpectedEof("stream combined CRC"))
+            }
+            if stored_combined != combined_crc {
+                return .Err(.StreamCrcMismatch { expected: stored_combined, actual: combined_crc })
+            }
+            return .Ok(())
+        }
+
+        if m_hi != BLOCK_MAGIC_HI || m_lo != BLOCK_MAGIC_LO {
+            return .Err(.DataError("invalid 48-bit block header magic"))
+        }
+
+        let block_res = decompress_block(mut br, data, max_block_size, mut out)
+        match block_res {
+            .Ok(bcrc) => {
+                combined_crc = blood_bzip2.crc32.combine_crc(combined_crc, bcrc)
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn decompress_block(
+    mut br: blood_bzip2.bitio.BitReader,
+    data: [u8],
+    max_block_size: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<u32, Bz2Error> {
+    let .Some(stored_block_crc) = br.read_bits(data, 32u32) else {
+        return .Err(.UnexpectedEof("block CRC"))
+    }
+    let .Some(rand_bit) = br.read_bit(data) else {
+        return .Err(.UnexpectedEof("randomised bit"))
+    }
+    let randomised: bool = rand_bit != 0u32
+
+    let .Some(orig_ptr) = br.read_bits(data, 24u32) else {
+        return .Err(.UnexpectedEof("orig_ptr"))
+    }
+
+    // Read 16x16 symbol presence bitmap
+    let .Some(mask16) = br.read_bits(data, 16u32) else {
+        return .Err(.UnexpectedEof("in_use_16 bitmap"))
+    }
+
+    let seq_to_unseq: [u8; 256] = [0u8; 256]
+    let n_in_use: u64 = 0u64
+    let g: u64 = 0u64
+    while g < 16u64 {
+        let gbit: u32 = (mask16 >> (15u64 - g).to_u32()) & 1u32
+        if gbit != 0u32 {
+            let .Some(submask) = br.read_bits(data, 16u32) else {
+                return .Err(.UnexpectedEof("in_use subgroup bitmap"))
+            }
+            let j: u64 = 0u64
+            while j < 16u64 {
+                if ((submask >> (15u64 - j).to_u32()) & 1u32) != 0u32 {
+                    seq_to_unseq[n_in_use] = (g * 16u64 + j).to_u8()
+                    n_in_use = n_in_use + 1u64
+                }
+                j = j + 1u64
+            }
+        }
+        g = g + 1u64
+    }
+
+    if n_in_use == 0u64 {
+        return .Err(.DataError("block has zero symbols in use"))
+    }
+
+    let alpha_size: u64 = n_in_use + 2u64
+    let eob: u32 = (n_in_use + 1u64).to_u32()
+
+    let .Some(n_groups_u32) = br.read_bits(data, 3u32) else {
+        return .Err(.UnexpectedEof("n_groups"))
+    }
+    if n_groups_u32 < 2u32 || n_groups_u32 > 6u32 {
+        return .Err(.DataError("n_groups out of valid range 2..6"))
+    }
+    let n_groups: u64 = n_groups_u32.to_u64()
+
+    let .Some(n_selectors_u32) = br.read_bits(data, 15u32) else {
+        return .Err(.UnexpectedEof("n_selectors"))
+    }
+    if n_selectors_u32 == 0u32 {
+        return .Err(.DataError("n_selectors must be >= 1"))
+    }
+    let n_selectors: u64 = n_selectors_u32.to_u64()
+
+    // Read & undo MTF on selectors
+    let pos: [u8; 6] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    let selectors: Vec<u8> = Vec.with_capacity<u8>(n_selectors)
+    let si: u64 = 0u64
+    while si < n_selectors {
+        let j: u64 = 0u64
+        while true {
+            let .Some(bit) = br.read_bit(data) else {
+                return .Err(.UnexpectedEof("selector unary code"))
+            }
+            if bit == 0u32 {
+                break
+            }
+            j = j + 1u64
+            if j >= n_groups {
+                return .Err(.DataError("selector MTF index exceeds n_groups"))
+            }
+        }
+        let chosen: u8 = pos[j]
+        let mv: u64 = j
+        while mv > 0u64 {
+            pos[mv] = pos[mv - 1u64]
+            mv = mv - 1u64
+        }
+        pos[0u64] = chosen
+        selectors.push(chosen)
+        si = si + 1u64
+    }
+
+    // Read delta-encoded Huffman code lengths and build decode tables
+    let tables: Vec<blood_bzip2.huffman.DecodeTable> = Vec.with_capacity<blood_bzip2.huffman.DecodeTable>(n_groups)
+    let t: u64 = 0u64
+    while t < n_groups {
+        let .Some(curr_u32) = br.read_bits(data, 5u32) else {
+            return .Err(.UnexpectedEof("initial Huffman code length"))
+        }
+        let curr: i32 = curr_u32.to_i32()
+        let lens: [u8; 258] = [0u8; 258]
+        let s: u64 = 0u64
+        while s < alpha_size {
+            while true {
+                if curr < 1i32 || curr > 20i32 {
+                    return .Err(.DataError("Huffman code length out of range 1..20"))
+                }
+                let .Some(b1) = br.read_bit(data) else {
+                    return .Err(.UnexpectedEof("Huffman length delta flag"))
+                }
+                if b1 == 0u32 {
+                    break
+                }
+                let .Some(b2) = br.read_bit(data) else {
+                    return .Err(.UnexpectedEof("Huffman length delta sign"))
+                }
+                if b2 == 0u32 {
+                    curr = curr + 1i32
+                } else {
+                    curr = curr - 1i32
+                }
+            }
+            lens[s] = curr.to_u8()
+            s = s + 1u64
+        }
+
+        let tbl_opt = blood_bzip2.huffman.build_decode_table(lens, alpha_size)
+        let .Some(tbl) = tbl_opt else {
+            return .Err(.DataError("invalid or oversubscribed Huffman table"))
+        }
+        tables.push(tbl)
+        t = t + 1u64
+    }
+
+    // Decode Huffman-coded MTF symbols directly into BWT `tt` buffer + byte frequencies `unzftab`
+    let yy: [u8; 256] = seq_to_unseq
+    let unzftab: [u32; 256] = [0u32; 256]
+    let tt: Vec<u32> = Vec.with_capacity<u32>(if max_block_size > 16384u64 { 16384u64 } else { max_block_size })
+
+    let group_no: u64 = 0u64
+    let group_pos: u64 = 0u64
+    let cur_tbl: u64 = selectors[0u64].to_u64()
+
+    // Read initial symbol
+    let next_sym: u32 = 0u32
+    let sym_res0 = decode_next_from_groups(tables, selectors, mut group_no, mut group_pos, mut cur_tbl, mut br, data)
+    match sym_res0 {
+        .Ok(v) => { next_sym = v }
+        .Err(e) => return .Err(e),
+    }
+
+    while next_sym != eob {
+        if next_sym == 0u32 || next_sym == 1u32 {
+            let es: u64 = 0u64
+            let n_pow: u64 = 1u64
+            while next_sym == 0u32 || next_sym == 1u32 {
+                if n_pow > max_block_size {
+                    return .Err(.DataError("RLE2 zero-run exponent overflow"))
+                }
+                if next_sym == 0u32 {
+                    es = es + n_pow
+                } else {
+                    es = es + (n_pow << 1u64)
+                }
+                if es > max_block_size || tt.len() + es > max_block_size {
+                    return .Err(.DataError("RLE2 zero-run exceeds block size"))
+                }
+                n_pow = n_pow << 1u64
+
+                let sr = decode_next_from_groups(tables, selectors, mut group_no, mut group_pos, mut cur_tbl, mut br, data)
+                match sr {
+                    .Ok(v) => { next_sym = v }
+                    .Err(e) => return .Err(e),
+                }
+            }
+
+            let ch: u8 = yy[0u64]
+            let ch32: u32 = ch.to_u32()
+            unzftab[ch.to_u64()] = unzftab[ch.to_u64()] + es.to_u32()
+            let r: u64 = 0u64
+            while r < es {
+                tt.push(ch32)
+                r = r + 1u64
+            }
+        } else {
+            if tt.len() >= max_block_size {
+                return .Err(.DataError("decoded block exceeds declared block size"))
+            }
+            let j: u64 = (next_sym - 1u32).to_u64()
+            if j >= n_in_use {
+                return .Err(.DataError("MTF index out of bounds"))
+            }
+            let ch: u8 = yy[j]
+            let mv: u64 = j
+            while mv > 0u64 {
+                yy[mv] = yy[mv - 1u64]
+                mv = mv - 1u64
+            }
+            yy[0u64] = ch
+
+            unzftab[ch.to_u64()] = unzftab[ch.to_u64()] + 1u32
+            tt.push(ch.to_u32())
+
+            let sr = decode_next_from_groups(tables, selectors, mut group_no, mut group_pos, mut cur_tbl, mut br, data)
+            match sr {
+                .Ok(v) => { next_sym = v }
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+
+    if tt.len() == 0u64 || orig_ptr.to_u64() >= tt.len() {
+        return .Err(.DataError("orig_ptr out of decoded block bounds"))
+    }
+
+    let crc = blood_bzip2.crc32.Crc32.new()
+    let ok = blood_bzip2.bwt.inverse_bwt_rle1_into(mut tt, unzftab, orig_ptr, randomised, mut out, mut crc)
+    if !ok {
+        return .Err(.DataError("inverse BWT failed"))
+    }
+
+    let computed_crc: u32 = crc.finalize()
+    if computed_crc != stored_block_crc {
+        return .Err(.BlockCrcMismatch { expected: stored_block_crc, actual: computed_crc })
+    }
+    .Ok(computed_crc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_next_from_groups(
+    tables: [blood_bzip2.huffman.DecodeTable],
+    selectors: [u8],
+    mut group_no: u64,
+    mut group_pos: u64,
+    mut cur_tbl: u64,
+    mut br: blood_bzip2.bitio.BitReader,
+    data: [u8],
+) -> Result<u32, Bz2Error> {
+    if group_pos == 0u64 {
+        if group_no >= selectors.len() {
+            return .Err(.DataError("ran out of Huffman selectors before EOB"))
+        }
+        cur_tbl = selectors[group_no].to_u64()
+        group_no = group_no + 1u64
+        group_pos = blood_bzip2.huffman.GROUP_SIZE
+    }
+    group_pos = group_pos - 1u64
+    let r = blood_bzip2.huffman.decode_symbol(tables[cur_tbl], mut br, data)
+    match r {
+        .Sym(v) => .Ok(v),
+        .Eof => .Err(.UnexpectedEof("inside Huffman-coded block")),
+        .InvalidCode => .Err(.DataError("invalid Huffman codeword")),
+    }
+}

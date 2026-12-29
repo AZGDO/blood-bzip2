@@ -1,0 +1,782 @@
+/// Forward circular Burrows-Wheeler Transform (linear-time O(N) SA-IS),
+/// O(N) single-cache-miss Inverse BWT, RLE1 encoding/decoding, and legacy
+/// randomized-block table (`BZ2_rNums` verified from `libbz2.1.dylib @ 0x144a0`).
+namespace blood_bzip2.bwt
+
+/// 512-entry randomization table for legacy bzip2 0.9.0 `blockRandomised == 1` blocks.
+/// Verified directly against `libbz2.1.dylib` at `0x144a0` via `flex read-mem`.
+pub const BZ2_RNUMS: [u16; 512] = [
+    619u16, 720u16, 127u16, 481u16, 931u16, 816u16, 813u16, 233u16, 566u16, 247u16, 985u16, 724u16, 205u16, 454u16, 863u16, 491u16,
+    741u16, 242u16, 949u16, 214u16, 733u16, 859u16, 335u16, 708u16, 621u16, 574u16, 73u16, 654u16, 730u16, 472u16, 419u16, 436u16,
+    278u16, 496u16, 867u16, 210u16, 399u16, 680u16, 480u16, 51u16, 878u16, 465u16, 811u16, 169u16, 869u16, 675u16, 611u16, 697u16,
+    867u16, 561u16, 862u16, 687u16, 507u16, 283u16, 482u16, 129u16, 807u16, 591u16, 733u16, 623u16, 150u16, 238u16, 59u16, 379u16,
+    684u16, 877u16, 625u16, 169u16, 643u16, 105u16, 170u16, 607u16, 520u16, 932u16, 727u16, 476u16, 693u16, 425u16, 174u16, 647u16,
+    73u16, 122u16, 335u16, 530u16, 442u16, 853u16, 695u16, 249u16, 445u16, 515u16, 909u16, 545u16, 703u16, 919u16, 874u16, 474u16,
+    882u16, 500u16, 594u16, 612u16, 641u16, 801u16, 220u16, 162u16, 819u16, 984u16, 589u16, 513u16, 495u16, 799u16, 161u16, 604u16,
+    958u16, 533u16, 221u16, 400u16, 386u16, 867u16, 600u16, 782u16, 382u16, 596u16, 414u16, 171u16, 516u16, 375u16, 682u16, 485u16,
+    911u16, 276u16, 98u16, 553u16, 163u16, 354u16, 666u16, 933u16, 424u16, 341u16, 533u16, 870u16, 227u16, 730u16, 475u16, 186u16,
+    263u16, 647u16, 537u16, 686u16, 600u16, 224u16, 469u16, 68u16, 770u16, 919u16, 190u16, 373u16, 294u16, 822u16, 808u16, 206u16,
+    184u16, 943u16, 795u16, 384u16, 383u16, 461u16, 404u16, 758u16, 839u16, 887u16, 715u16, 67u16, 618u16, 276u16, 204u16, 918u16,
+    873u16, 777u16, 604u16, 560u16, 951u16, 160u16, 578u16, 722u16, 79u16, 804u16, 96u16, 409u16, 713u16, 940u16, 652u16, 934u16,
+    970u16, 447u16, 318u16, 353u16, 859u16, 672u16, 112u16, 785u16, 645u16, 863u16, 803u16, 350u16, 139u16, 93u16, 354u16, 99u16,
+    820u16, 908u16, 609u16, 772u16, 154u16, 274u16, 580u16, 184u16, 79u16, 626u16, 630u16, 742u16, 653u16, 282u16, 762u16, 623u16,
+    680u16, 81u16, 927u16, 626u16, 789u16, 125u16, 411u16, 521u16, 938u16, 300u16, 821u16, 78u16, 343u16, 175u16, 128u16, 250u16,
+    170u16, 774u16, 972u16, 275u16, 999u16, 639u16, 495u16, 78u16, 352u16, 126u16, 857u16, 956u16, 358u16, 619u16, 580u16, 124u16,
+    737u16, 594u16, 701u16, 612u16, 669u16, 112u16, 134u16, 694u16, 363u16, 992u16, 809u16, 743u16, 168u16, 974u16, 944u16, 375u16,
+    748u16, 52u16, 600u16, 747u16, 642u16, 182u16, 862u16, 81u16, 344u16, 805u16, 988u16, 739u16, 511u16, 655u16, 814u16, 334u16,
+    249u16, 515u16, 897u16, 955u16, 664u16, 981u16, 649u16, 113u16, 974u16, 459u16, 893u16, 228u16, 433u16, 837u16, 553u16, 268u16,
+    926u16, 240u16, 102u16, 654u16, 459u16, 51u16, 686u16, 754u16, 806u16, 760u16, 493u16, 403u16, 415u16, 394u16, 687u16, 700u16,
+    946u16, 670u16, 656u16, 610u16, 738u16, 392u16, 760u16, 799u16, 887u16, 653u16, 978u16, 321u16, 576u16, 617u16, 626u16, 502u16,
+    894u16, 679u16, 243u16, 440u16, 680u16, 879u16, 194u16, 572u16, 640u16, 724u16, 926u16, 56u16, 204u16, 700u16, 707u16, 151u16,
+    457u16, 449u16, 797u16, 195u16, 791u16, 558u16, 945u16, 679u16, 297u16, 59u16, 87u16, 824u16, 713u16, 663u16, 412u16, 693u16,
+    342u16, 606u16, 134u16, 108u16, 571u16, 364u16, 631u16, 212u16, 174u16, 643u16, 304u16, 329u16, 343u16, 97u16, 430u16, 751u16,
+    497u16, 314u16, 983u16, 374u16, 822u16, 928u16, 140u16, 206u16, 73u16, 263u16, 980u16, 736u16, 876u16, 478u16, 430u16, 305u16,
+    170u16, 514u16, 364u16, 692u16, 829u16, 82u16, 855u16, 953u16, 676u16, 246u16, 369u16, 970u16, 294u16, 750u16, 807u16, 827u16,
+    150u16, 790u16, 288u16, 923u16, 804u16, 378u16, 215u16, 828u16, 592u16, 281u16, 565u16, 555u16, 710u16, 82u16, 896u16, 831u16,
+    547u16, 261u16, 524u16, 462u16, 293u16, 465u16, 502u16, 56u16, 661u16, 821u16, 976u16, 991u16, 658u16, 869u16, 905u16, 758u16,
+    745u16, 193u16, 768u16, 550u16, 608u16, 933u16, 378u16, 286u16, 215u16, 979u16, 792u16, 961u16, 61u16, 688u16, 793u16, 644u16,
+    986u16, 403u16, 106u16, 366u16, 905u16, 644u16, 372u16, 567u16, 466u16, 434u16, 645u16, 210u16, 389u16, 550u16, 919u16, 135u16,
+    780u16, 773u16, 635u16, 389u16, 707u16, 100u16, 626u16, 958u16, 165u16, 504u16, 920u16, 176u16, 193u16, 713u16, 857u16, 265u16,
+    203u16, 50u16, 668u16, 108u16, 645u16, 990u16, 626u16, 197u16, 510u16, 357u16, 358u16, 850u16, 858u16, 364u16, 936u16, 638u16,
+]
+
+pub struct BwtResult {
+    pub last_col: Vec<u8>,
+    pub orig_ptr: u32,
+}
+
+priv const SA_EMPTY: u32 = 0xffffffffu32
+
+@inline(always)
+@overflow(wrap)
+priv fn bit_get(bits: [u8], i: u64) -> bool {
+    ((bits[i >> 3u64] >> (i & 7u64).to_u8()) & 1u8) != 0u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bit_set(mut bits: Vec<u8>, i: u64) {
+    let idx: u64 = i >> 3u64
+    let mask: u8 = 1u8 << (i & 7u64).to_u8()
+    bits[idx] = bits[idx] | mask
+}
+
+@inline(always)
+priv fn is_lms(bits: [u8], i: u64) -> bool {
+    i > 0u64 && bit_get(bits, i) && !bit_get(bits, i - 1u64)
+}
+
+@overflow(wrap)
+priv fn set_bucket_heads(counts: [u32], mut bkt: Vec<u32>, k: u64) {
+    let sum: u32 = 1u32
+    let c: u64 = 0u64
+    while c < k {
+        bkt[c] = sum
+        sum = sum + counts[c]
+        c = c + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn set_bucket_tails(counts: [u32], mut bkt: Vec<u32>, k: u64) {
+    let sum: u32 = 1u32
+    let c: u64 = 0u64
+    while c < k {
+        sum = sum + counts[c]
+        bkt[c] = sum
+        c = c + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn induce_l_u8(text: [u8], is_s: [u8], counts: [u32], mut bkt: Vec<u32>, mut sa: Vec<u32>, m: u64) {
+    set_bucket_heads(counts, mut bkt, 256u64)
+    let i: u64 = 0u64
+    while i <= m {
+        let v: u32 = sa[i]
+        if v != SA_EMPTY && v > 0u32 {
+            let p: u64 = (v - 1u32).to_u64()
+            if !bit_get(is_s, p) {
+                let c: u64 = text[p].to_u64()
+                let pos: u64 = bkt[c].to_u64()
+                sa[pos] = p.to_u32()
+                bkt[c] = bkt[c] + 1u32
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn induce_s_u8(text: [u8], is_s: [u8], counts: [u32], mut bkt: Vec<u32>, mut sa: Vec<u32>, m: u64) {
+    set_bucket_tails(counts, mut bkt, 256u64)
+    let i: u64 = m
+    while true {
+        let v: u32 = sa[i]
+        if v != SA_EMPTY && v > 0u32 {
+            let p: u64 = (v - 1u32).to_u64()
+            if bit_get(is_s, p) {
+                let c: u64 = text[p].to_u64()
+                bkt[c] = bkt[c] - 1u32
+                let pos: u64 = bkt[c].to_u64()
+                sa[pos] = p.to_u32()
+            }
+        }
+        if i == 0u64 {
+            break
+        }
+        i = i - 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn lms_equal_u8(text: [u8], is_s: [u8], m: u64, p1: u64, p2: u64) -> bool {
+    if text[p1] != text[p2] {
+        return false
+    }
+    let d: u64 = 1u64
+    while true {
+        let a: u64 = p1 + d
+        let b: u64 = p2 + d
+        let a_lms: bool = is_lms(is_s, a)
+        let b_lms: bool = is_lms(is_s, b)
+        if a_lms && b_lms {
+            if a == m && b == m {
+                return true
+            }
+            if a == m || b == m {
+                return false
+            }
+            return text[a] == text[b]
+        }
+        if a_lms || b_lms {
+            return false
+        }
+        if text[a] != text[b] || bit_get(is_s, a) != bit_get(is_s, b) {
+            return false
+        }
+        d = d + 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn induce_l_u32(text: [u32], is_s: [u8], counts: [u32], mut bkt: Vec<u32>, mut sa: Vec<u32>, m: u64, k: u64) {
+    set_bucket_heads(counts, mut bkt, k)
+    let i: u64 = 0u64
+    while i <= m {
+        let v: u32 = sa[i]
+        if v != SA_EMPTY && v > 0u32 {
+            let p: u64 = (v - 1u32).to_u64()
+            if !bit_get(is_s, p) {
+                let c: u64 = text[p].to_u64()
+                let pos: u64 = bkt[c].to_u64()
+                sa[pos] = p.to_u32()
+                bkt[c] = bkt[c] + 1u32
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn induce_s_u32(text: [u32], is_s: [u8], counts: [u32], mut bkt: Vec<u32>, mut sa: Vec<u32>, m: u64, k: u64) {
+    set_bucket_tails(counts, mut bkt, k)
+    let i: u64 = m
+    while true {
+        let v: u32 = sa[i]
+        if v != SA_EMPTY && v > 0u32 {
+            let p: u64 = (v - 1u32).to_u64()
+            if bit_get(is_s, p) {
+                let c: u64 = text[p].to_u64()
+                bkt[c] = bkt[c] - 1u32
+                let pos: u64 = bkt[c].to_u64()
+                sa[pos] = p.to_u32()
+            }
+        }
+        if i == 0u64 {
+            break
+        }
+        i = i - 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn lms_equal_u32(text: [u32], is_s: [u8], m: u64, p1: u64, p2: u64) -> bool {
+    if text[p1] != text[p2] {
+        return false
+    }
+    let d: u64 = 1u64
+    while true {
+        let a: u64 = p1 + d
+        let b: u64 = p2 + d
+        let a_lms: bool = is_lms(is_s, a)
+        let b_lms: bool = is_lms(is_s, b)
+        if a_lms && b_lms {
+            if a == m && b == m {
+                return true
+            }
+            if a == m || b == m {
+                return false
+            }
+            return text[a] == text[b]
+        }
+        if a_lms || b_lms {
+            return false
+        }
+        if text[a] != text[b] || bit_get(is_s, a) != bit_get(is_s, b) {
+            return false
+        }
+        d = d + 1u64
+    }
+    false
+}
+
+/// Recursive SA-IS for integer alphabet `0..k` with virtual unique smallest sentinel at index `m = text.len()`.
+@overflow(wrap)
+priv fn sais_u32(text: [u32], k: u64) -> Vec<u32> {
+    let m: u64 = text.len()
+    let sa: Vec<u32> = Vec.filled<u32>(m + 1u64, SA_EMPTY)
+    if m == 0u64 {
+        sa[0u64] = 0u32
+        return sa
+    }
+    if m == 1u64 {
+        sa[0u64] = 1u32
+        sa[1u64] = 0u32
+        return sa
+    }
+
+    let is_s: Vec<u8> = Vec.filled<u8>((m >> 3u64) + 2u64, 0u8)
+    bit_set(mut is_s, m)
+    // m - 1 is L-type (0)
+    if m >= 2u64 {
+        let i: u64 = m - 2u64
+        while true {
+            let a: u32 = text[i]
+            let b: u32 = text[i + 1u64]
+            if a < b || (a == b && bit_get(is_s, i + 1u64)) {
+                bit_set(mut is_s, i)
+            }
+            if i == 0u64 {
+                break
+            }
+            i = i - 1u64
+        }
+    }
+
+    let counts: Vec<u32> = Vec.filled<u32>(k, 0u32)
+    let idx: u64 = 0u64
+    while idx < m {
+        let c: u64 = text[idx].to_u64()
+        counts[c] = counts[c] + 1u32
+        idx = idx + 1u64
+    }
+
+    let bkt: Vec<u32> = Vec.filled<u32>(k, 0u32)
+    set_bucket_tails(counts, mut bkt, k)
+    sa[0u64] = m.to_u32()
+
+    let lms_pos: Vec<u32> = Vec.new<u32>()
+    let p: u64 = 1u64
+    while p < m {
+        if is_lms(is_s, p) {
+            lms_pos.push(p.to_u32())
+            let c: u64 = text[p].to_u64()
+            bkt[c] = bkt[c] - 1u32
+            sa[bkt[c].to_u64()] = p.to_u32()
+        }
+        p = p + 1u64
+    }
+
+    induce_l_u32(text, is_s, counts, mut bkt, mut sa, m, k)
+    induce_s_u32(text, is_s, counts, mut bkt, mut sa, m, k)
+
+    let n_lms_non_sent: u64 = lms_pos.len()
+    if n_lms_non_sent == 0u64 {
+        return sa
+    }
+
+    // Compact sorted LMS suffixes (sa[0] == m, sa[1..=n_lms_non_sent] are sorted non-sentinel LMS)
+    let n1: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= m {
+        let pos: u64 = sa[i].to_u64()
+        if is_lms(is_s, pos) {
+            sa[n1] = pos.to_u32()
+            n1 = n1 + 1u64
+        }
+        i = i + 1u64
+    }
+
+    // Clear name buffer sa[n1..=m]
+    let j: u64 = n1
+    while j <= m {
+        sa[j] = SA_EMPTY
+        j = j + 1u64
+    }
+
+    // Assign lexicographic names to sorted non-sentinel LMS substrings
+    let name: u32 = 0u32
+    let prev: u64 = sa[1u64].to_u64()
+    sa[n1 + (prev >> 1u64)] = 0u32
+    let s_idx: u64 = 2u64
+    while s_idx < n1 {
+        let curr: u64 = sa[s_idx].to_u64()
+        if !lms_equal_u32(text, is_s, m, prev, curr) {
+            name = name + 1u32
+        }
+        sa[n1 + (curr >> 1u64)] = name
+        prev = curr
+        s_idx = s_idx + 1u64
+    }
+
+    let num_names: u64 = name.to_u64() + 1u64
+    let s1: Vec<u32> = Vec.with_capacity<u32>(n_lms_non_sent)
+    let scan: u64 = n1
+    while scan <= m {
+        let v: u32 = sa[scan]
+        if v != SA_EMPTY {
+            s1.push(v)
+        }
+        scan = scan + 1u64
+    }
+
+    let sa1: Vec<u32> = if num_names < n_lms_non_sent {
+        sais_u32(s1, num_names)
+    } else {
+        let direct: Vec<u32> = Vec.filled<u32>(n_lms_non_sent + 1u64, 0u32)
+        direct[0u64] = n_lms_non_sent.to_u32()
+        let di: u64 = 0u64
+        while di < n_lms_non_sent {
+            direct[s1[di].to_u64() + 1u64] = di.to_u32()
+            di = di + 1u64
+        }
+        direct
+    }
+
+    // Final induced sort using exact sorted LMS order
+    let clr: u64 = 0u64
+    while clr <= m {
+        sa[clr] = SA_EMPTY
+        clr = clr + 1u64
+    }
+    set_bucket_tails(counts, mut bkt, k)
+    sa[0u64] = m.to_u32()
+
+    let ri: u64 = n_lms_non_sent
+    while ri >= 1u64 {
+        let pos: u64 = lms_pos[sa1[ri].to_u64()].to_u64()
+        let c: u64 = text[pos].to_u64()
+        bkt[c] = bkt[c] - 1u32
+        sa[bkt[c].to_u64()] = pos.to_u32()
+        ri = ri - 1u64
+    }
+
+    induce_l_u32(text, is_s, counts, mut bkt, mut sa, m, k)
+    induce_s_u32(text, is_s, counts, mut bkt, mut sa, m, k)
+    sa
+}
+
+/// Top-level byte-alphabet SA-IS with virtual unique smallest sentinel at index `m = text.len()`.
+@overflow(wrap)
+priv fn sais_u8(text: [u8]) -> Vec<u32> {
+    let m: u64 = text.len()
+    let sa: Vec<u32> = Vec.filled<u32>(m + 1u64, SA_EMPTY)
+    if m == 0u64 {
+        sa[0u64] = 0u32
+        return sa
+    }
+    if m == 1u64 {
+        sa[0u64] = 1u32
+        sa[1u64] = 0u32
+        return sa
+    }
+
+    let is_s: Vec<u8> = Vec.filled<u8>((m >> 3u64) + 2u64, 0u8)
+    bit_set(mut is_s, m)
+    if m >= 2u64 {
+        let i: u64 = m - 2u64
+        while true {
+            let a: u8 = text[i]
+            let b: u8 = text[i + 1u64]
+            if a < b || (a == b && bit_get(is_s, i + 1u64)) {
+                bit_set(mut is_s, i)
+            }
+            if i == 0u64 {
+                break
+            }
+            i = i - 1u64
+        }
+    }
+
+    let counts: Vec<u32> = Vec.filled<u32>(256u64, 0u32)
+    let idx: u64 = 0u64
+    while idx < m {
+        let c: u64 = text[idx].to_u64()
+        counts[c] = counts[c] + 1u32
+        idx = idx + 1u64
+    }
+
+    let bkt: Vec<u32> = Vec.filled<u32>(256u64, 0u32)
+    set_bucket_tails(counts, mut bkt, 256u64)
+    sa[0u64] = m.to_u32()
+
+    let lms_pos: Vec<u32> = Vec.new<u32>()
+    let p: u64 = 1u64
+    while p < m {
+        if is_lms(is_s, p) {
+            lms_pos.push(p.to_u32())
+            let c: u64 = text[p].to_u64()
+            bkt[c] = bkt[c] - 1u32
+            sa[bkt[c].to_u64()] = p.to_u32()
+        }
+        p = p + 1u64
+    }
+
+    induce_l_u8(text, is_s, counts, mut bkt, mut sa, m)
+    induce_s_u8(text, is_s, counts, mut bkt, mut sa, m)
+
+    let n_lms_non_sent: u64 = lms_pos.len()
+    if n_lms_non_sent == 0u64 {
+        return sa
+    }
+
+    let n1: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= m {
+        let pos: u64 = sa[i].to_u64()
+        if is_lms(is_s, pos) {
+            sa[n1] = pos.to_u32()
+            n1 = n1 + 1u64
+        }
+        i = i + 1u64
+    }
+
+    let j: u64 = n1
+    while j <= m {
+        sa[j] = SA_EMPTY
+        j = j + 1u64
+    }
+
+    let name: u32 = 0u32
+    let prev: u64 = sa[1u64].to_u64()
+    sa[n1 + (prev >> 1u64)] = 0u32
+    let s_idx: u64 = 2u64
+    while s_idx < n1 {
+        let curr: u64 = sa[s_idx].to_u64()
+        if !lms_equal_u8(text, is_s, m, prev, curr) {
+            name = name + 1u32
+        }
+        sa[n1 + (curr >> 1u64)] = name
+        prev = curr
+        s_idx = s_idx + 1u64
+    }
+
+    let num_names: u64 = name.to_u64() + 1u64
+    let s1: Vec<u32> = Vec.with_capacity<u32>(n_lms_non_sent)
+    let scan: u64 = n1
+    while scan <= m {
+        let v: u32 = sa[scan]
+        if v != SA_EMPTY {
+            s1.push(v)
+        }
+        scan = scan + 1u64
+    }
+
+    let sa1: Vec<u32> = if num_names < n_lms_non_sent {
+        sais_u32(s1, num_names)
+    } else {
+        let direct: Vec<u32> = Vec.filled<u32>(n_lms_non_sent + 1u64, 0u32)
+        direct[0u64] = n_lms_non_sent.to_u32()
+        let di: u64 = 0u64
+        while di < n_lms_non_sent {
+            direct[s1[di].to_u64() + 1u64] = di.to_u32()
+            di = di + 1u64
+        }
+        direct
+    }
+
+    let clr: u64 = 0u64
+    while clr <= m {
+        sa[clr] = SA_EMPTY
+        clr = clr + 1u64
+    }
+    set_bucket_tails(counts, mut bkt, 256u64)
+    sa[0u64] = m.to_u32()
+
+    let ri: u64 = n_lms_non_sent
+    while ri >= 1u64 {
+        let pos: u64 = lms_pos[sa1[ri].to_u64()].to_u64()
+        let c: u64 = text[pos].to_u64()
+        bkt[c] = bkt[c] - 1u32
+        sa[bkt[c].to_u64()] = pos.to_u32()
+        ri = ri - 1u64
+    }
+
+    induce_l_u8(text, is_s, counts, mut bkt, mut sa, m)
+    induce_s_u8(text, is_s, counts, mut bkt, mut sa, m)
+    sa
+}
+
+/// Forward circular Burrows-Wheeler Transform in guaranteed O(N) time using SA-IS on `block + block`.
+@overflow(wrap)
+pub fn forward_bwt(block: [u8]) -> BwtResult {
+    let n: u64 = block.len()
+    if n == 0u64 {
+        return BwtResult { last_col: Vec.new<u8>(), orig_ptr: 0u32 }
+    }
+    if n == 1u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(1u64)
+        out.push(block[0u64])
+        return BwtResult { last_col: out, orig_ptr: 0u32 }
+    }
+
+    let doubled = std.bytes.Bytes.with_capacity(n * 2u64)
+    doubled.push_bytes(block)
+    doubled.push_bytes(block)
+    let sa: Vec<u32> = sais_u8(doubled.view_of())
+
+    let last_col: Vec<u8> = Vec.with_capacity<u8>(n)
+    let orig_ptr: u32 = 0u32
+    let n32: u32 = n.to_u32()
+    let m: u64 = n * 2u64
+    let out_idx: u32 = 0u32
+    let i: u64 = 0u64
+    while i <= m {
+        let p: u32 = sa[i]
+        if p < n32 {
+            if p == 0u32 {
+                orig_ptr = out_idx
+                last_col.push(block[n - 1u64])
+            } else {
+                last_col.push(block[(p - 1u32).to_u64()])
+            }
+            out_idx = out_idx + 1u32
+        }
+        i = i + 1u64
+    }
+    BwtResult { last_col, orig_ptr }
+}
+
+/// Pure inverse BWT (without RLE1 decoding) for testing and library consumers.
+@overflow(wrap)
+pub fn inverse_bwt_raw(last_col: [u8], orig_ptr: u32) -> Option<Vec<u8>> {
+    let n: u64 = last_col.len()
+    if n == 0u64 {
+        return .Some(Vec.new<u8>())
+    }
+    if orig_ptr.to_u64() >= n {
+        return .None
+    }
+
+    let counts: [u32; 256] = [0u32; 256]
+    let tt: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = last_col[i]
+        let idx: u64 = b.to_u64()
+        counts[idx] = counts[idx] + 1u32
+        tt.push(b.to_u32())
+        i = i + 1u64
+    }
+
+    let cftab: [u32; 256] = [0u32; 256]
+    let sum: u32 = 0u32
+    let c: u64 = 0u64
+    while c < 256u64 {
+        cftab[c] = sum
+        sum = sum + counts[c]
+        c = c + 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < n {
+        let ch: u64 = (tt[j] & 0xffu32).to_u64()
+        let dest: u64 = cftab[ch].to_u64()
+        tt[dest] = tt[dest] | (j.to_u32() << 8u32)
+        cftab[ch] = cftab[ch] + 1u32
+        j = j + 1u64
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let t_pos: u64 = (tt[orig_ptr.to_u64()] >> 8u32).to_u64()
+    let k: u64 = 0u64
+    while k < n {
+        let v: u32 = tt[t_pos]
+        out.push((v & 0xffu32).to_u8())
+        t_pos = (v >> 8u32).to_u64()
+        k = k + 1u64
+    }
+    .Some(out)
+}
+
+/// Fused O(N) Inverse BWT + optional legacy randomization XOR + RLE1 decoding + block CRC32.
+/// `tt` initially holds `last_col[i].to_u32()` in bits 0..7 and `unzftab` holds byte frequencies.
+@overflow(wrap)
+pub fn inverse_bwt_rle1_into(
+    mut tt: Vec<u32>,
+    unzftab: [u32; 256],
+    orig_ptr: u32,
+    randomised: bool,
+    mut out: std.bytes.Bytes,
+    mut crc: blood_bzip2.crc32.Crc32,
+) -> bool {
+    let n: u64 = tt.len()
+    if n == 0u64 || orig_ptr.to_u64() >= n {
+        return false
+    }
+
+    // Prefix sums into cftab
+    let cftab: [u32; 256] = [0u32; 256]
+    let sum: u32 = 0u32
+    let c: u64 = 0u64
+    while c < 256u64 {
+        cftab[c] = sum
+        sum = sum + unzftab[c]
+        c = c + 1u64
+    }
+
+    // Populate high 24 bits of tt[dest] with forward LF-mapping index
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u64 = (tt[i] & 0xffu32).to_u64()
+        let dest: u64 = cftab[ch].to_u64()
+        tt[dest] = tt[dest] | (i.to_u32() << 8u32)
+        cftab[ch] = cftab[ch] + 1u32
+        i = i + 1u64
+    }
+
+    let t_pos: u64 = (tt[orig_ptr.to_u64()] >> 8u32).to_u64()
+    let r_n_to_go: u32 = 0u32
+    let r_t_pos: u64 = 0u64
+
+    // RLE1 decoder state: runs of 4 identical bytes are followed by a 0..255 repeat count byte
+    let run_ch: u8 = 0u8
+    let run_len: u32 = 0u32
+
+    let k: u64 = 0u64
+    while k < n {
+        let v: u32 = tt[t_pos]
+        let ch: u8 = (v & 0xffu32).to_u8()
+        t_pos = (v >> 8u32).to_u64()
+
+        if randomised {
+            if r_n_to_go == 0u32 {
+                r_n_to_go = BZ2_RNUMS[r_t_pos].to_u32()
+                r_t_pos = (r_t_pos + 1u64) & 511u64
+            }
+            r_n_to_go = r_n_to_go - 1u32
+            if r_n_to_go == 1u32 {
+                ch = ch ^ 1u8
+            }
+        }
+
+        if run_len == 4u32 {
+            let extra: u64 = ch.to_u64()
+            let r: u64 = 0u64
+            while r < extra {
+                out.push_byte(run_ch)
+                r = r + 1u64
+            }
+            crc.update_repeat(run_ch, extra)
+            run_len = 0u32
+        } else {
+            out.push_byte(ch)
+            crc.update_byte(ch)
+            if run_len == 0u32 {
+                run_ch = ch
+                run_len = 1u32
+            } else if ch == run_ch {
+                run_len = run_len + 1u32
+            } else {
+                run_ch = ch
+                run_len = 1u32
+            }
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+/// Standalone RLE1 encoder (runs of 4..255 identical bytes -> 4 copies + (len - 4)).
+pub fn rle1_encode(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let run_ch: u8 = 0u8
+    let run_len: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        let b: u8 = data[i]
+        if run_len == 0u32 {
+            run_ch = b
+            run_len = 1u32
+        } else if b == run_ch && run_len < 255u32 {
+            run_len = run_len + 1u32
+        } else {
+            flush_rle1_run(mut out, run_ch, run_len)
+            run_ch = b
+            run_len = 1u32
+        }
+        i = i + 1u64
+    }
+    if run_len > 0u32 {
+        flush_rle1_run(mut out, run_ch, run_len)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Flush a single RLE1 run (1..=255) into `out`.
+@inline(always)
+pub fn flush_rle1_run(mut out: std.bytes.Bytes, ch: u8, run_len: u32) {
+    if run_len == 1u32 {
+        out.push_byte(ch)
+    } else if run_len == 2u32 {
+        out.push_byte(ch)
+        out.push_byte(ch)
+    } else if run_len == 3u32 {
+        out.push_byte(ch)
+        out.push_byte(ch)
+        out.push_byte(ch)
+    } else {
+        out.push_byte(ch)
+        out.push_byte(ch)
+        out.push_byte(ch)
+        out.push_byte(ch)
+        out.push_byte((run_len - 4u32).to_u8())
+    }
+}
+
+/// Standalone RLE1 decoder (for unit tests).
+pub fn rle1_decode(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let run_ch: u8 = 0u8
+    let run_len: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        let ch: u8 = data[i]
+        if run_len == 4u32 {
+            let extra: u64 = ch.to_u64()
+            let r: u64 = 0u64
+            while r < extra {
+                out.push_byte(run_ch)
+                r = r + 1u64
+            }
+            run_len = 0u32
+        } else {
+            out.push_byte(ch)
+            if run_len == 0u32 {
+                run_ch = ch
+                run_len = 1u32
+            } else if ch == run_ch {
+                run_len = run_len + 1u32
+            } else {
+                run_ch = ch
+                run_len = 1u32
+            }
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

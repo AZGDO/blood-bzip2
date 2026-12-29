@@ -1,0 +1,357 @@
+/// CLI front-end for `blood-bzip2` (`-c`, `-d`, `-z`, `-t`, `-1`..`-9`, `-k`, `-f`, `-h`, `-V`,
+/// combined short flags, file arguments, and stdin/stdout piping).
+namespace blood_bzip2
+
+pub const VERSION: str = "blood-bzip2 0.1.0 (pure Blood 0.0.25, reconstructed via flex)"
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Compress,
+    Decompress,
+    Test,
+}
+
+priv struct CliConfig {
+    mode: Mode,
+    to_stdout: bool,
+    keep: bool,
+    force: bool,
+    level: u8,
+    show_help: bool,
+    show_version: bool,
+    files: Vec<str>,
+}
+
+priv fn usage_text() -> str {
+    "blood-bzip2 - pure-Blood Bzip2 compressor & decompressor\n\nUsage: blood-bzip2 [OPTIONS] [FILES...]\n\nOptions:\n  -c, --stdout        Write output to standard output; keep input files\n  -d, --decompress    Force decompression\n  -z, --compress      Force compression (default)\n  -t, --test          Test compressed file integrity (verify CRC-32)\n  -1 .. -9            Set block size to 100k .. 900k (default: -9)\n  --fast              Alias for -1\n  --best              Alias for -9\n  -k, --keep          Keep (do not delete) input files\n  -f, --force         Overwrite existing output files\n  -h, --help          Show this help message and exit\n  -V, --version       Show version information and exit\n\nWith no FILES, or when FILE is '-', reads standard input and writes to standard output.\n"
+}
+
+priv fn parse_args(args: Vec<str>) -> Result<CliConfig, str> {
+    let mode: Mode = .Compress
+    let to_stdout: bool = false
+    let keep: bool = false
+    let force: bool = false
+    let level: u8 = 9u8
+    let show_help: bool = false
+    let show_version: bool = false
+    let files: Vec<str> = Vec.new<str>()
+    let end_of_opts: bool = false
+
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let arg: str = args[i].clone()
+        if end_of_opts || !arg.starts_with("-") || arg == "-" {
+            files.push(move arg)
+        } else if arg == "--" {
+            end_of_opts = true
+        } else if arg == "--stdout" {
+            to_stdout = true
+        } else if arg == "--decompress" || arg == "--uncompress" {
+            mode = .Decompress
+        } else if arg == "--compress" {
+            mode = .Compress
+        } else if arg == "--test" {
+            mode = .Test
+        } else if arg == "--keep" {
+            keep = true
+        } else if arg == "--force" {
+            force = true
+        } else if arg == "--fast" {
+            level = 1u8
+        } else if arg == "--best" {
+            level = 9u8
+        } else if arg == "--help" {
+            show_help = true
+        } else if arg == "--version" {
+            show_version = true
+        } else if arg.starts_with("--") {
+            return .Err("unrecognized option '$arg'")
+        } else {
+            // Parse short flags (including combined flags like -dc, -kf1)
+            let bytes: [u8] = arg
+            let j: u64 = 1u64
+            let m: u64 = bytes.len()
+            while j < m {
+                let ch: u8 = bytes[j]
+                if ch == 0x63u8 { // 'c'
+                    to_stdout = true
+                } else if ch == 0x64u8 { // 'd'
+                    mode = .Decompress
+                } else if ch == 0x7au8 { // 'z'
+                    mode = .Compress
+                } else if ch == 0x74u8 { // 't'
+                    mode = .Test
+                } else if ch == 0x6bu8 { // 'k'
+                    keep = true
+                } else if ch == 0x66u8 { // 'f'
+                    force = true
+                } else if ch == 0x68u8 { // 'h'
+                    show_help = true
+                } else if ch == 0x56u8 { // 'V'
+                    show_version = true
+                } else if ch >= 0x31u8 && ch <= 0x39u8 { // '1'..'9'
+                    level = ch - 0x30u8
+                } else {
+                    return .Err("unknown short flag in '$arg'")
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+
+    .Ok(CliConfig {
+        mode,
+        to_stdout,
+        keep,
+        force,
+        level,
+        show_help,
+        show_version,
+        files,
+    })
+}
+
+priv fn read_stdin_all() -> Result<Vec<u8>, str>
+    needs { std.sys.Stdio }
+{
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let got_res = try std.sys.Stdio.read_in(mut buf)
+        match got_res {
+            .Ok(got) => {
+                if got == 0u64 {
+                    break
+                }
+            }
+            .Err(_) => return .Err("failed to read from standard input"),
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn write_stdout_all(data: [u8]) -> Result<(), str>
+    needs { std.sys.Stdio }
+{
+    let res = try std.sys.Stdio.write_out(data)
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("failed to write to standard output"),
+    }
+}
+
+priv fn strip_bz2_suffix(path: str) -> Option<str> {
+    if path.ends_with(".bz2") && path.len() > 4u64 {
+        let base: str = path[0u64..(path.len() - 4u64)].clone()
+        return .Some(base)
+    }
+    if path.ends_with(".tbz2") && path.len() > 5u64 {
+        let base: str = path[0u64..(path.len() - 5u64)].clone()
+        base.push(".tar")
+        return .Some(base)
+    }
+    if path.ends_with(".tbz") && path.len() > 4u64 {
+        let base: str = path[0u64..(path.len() - 4u64)].clone()
+        base.push(".tar")
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn process_bytes(cfg: CliConfig, input: [u8], label: str) -> Result<Option<Vec<u8>>, str> {
+    match cfg.mode {
+        .Compress => {
+            let out = compress(input, cfg.level)
+            .Ok(.Some(out))
+        }
+        .Decompress => {
+            let res = decompress(input)
+            match res {
+                .Ok(out) => .Ok(.Some(out)),
+                .Err(e) => .Err("blood-bzip2: $label: ${e.message()}"),
+            }
+        }
+        .Test => {
+            let res = decompress(input)
+            match res {
+                .Ok(_) => .Ok(.None),
+                .Err(e) => .Err("blood-bzip2: $label: ${e.message()}"),
+            }
+        }
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let cfg_res = parse_args(args)
+    let cfg = match cfg_res {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("blood-bzip2: $msg")
+            return 1u8
+        }
+    }
+
+    if cfg.show_help {
+        let _ = write_stdout_all(usage_text())
+        return 0u8
+    }
+    if cfg.show_version {
+        let v: str = "$VERSION\n"
+        let _ = write_stdout_all(v)
+        return 0u8
+    }
+
+    // Stdin -> stdout / test mode when no files are provided
+    if cfg.files.is_empty() {
+        let in_res = read_stdin_all()
+        let input = match in_res {
+            .Ok(b) => b,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("blood-bzip2: $msg")
+                return 1u8
+            }
+        }
+        let proc_res = process_bytes(cfg, input, "(stdin)")
+        match proc_res {
+            .Ok(.Some(out)) => {
+                match write_stdout_all(out) {
+                    .Ok(_) => return 0u8,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("blood-bzip2: $msg")
+                        return 1u8
+                    }
+                }
+            }
+            .Ok(.None) => return 0u8,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                return 2u8
+            }
+        }
+    }
+
+    let exit_code: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = cfg.files.len()
+    while i < n {
+        let path: str = cfg.files[i].clone()
+        if path == "-" {
+            let in_res = read_stdin_all()
+            match in_res {
+                .Ok(input) => {
+                    match process_bytes(cfg, input, "(stdin)") {
+                        .Ok(.Some(out)) => {
+                            match write_stdout_all(out) {
+                                .Ok(_) => {}
+                                .Err(msg) => {
+                                    std.sys.Stdio.eprintln("blood-bzip2: $msg")
+                                    exit_code = 1u8
+                                }
+                            }
+                        }
+                        .Ok(.None) => {}
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln(msg)
+                            exit_code = 2u8
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("blood-bzip2: $msg")
+                    exit_code = 1u8
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+
+        let read_res = try std.sys.Fs.read(path)
+        let input = match read_res {
+            .Ok(b) => b,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("blood-bzip2: can't open input file $path")
+                exit_code = 1u8
+                i = i + 1u64
+                continue
+            }
+        }
+
+        let proc_res = process_bytes(cfg, input, path)
+        match proc_res {
+            .Ok(.None) => {
+                // Test mode succeeded for this file
+            }
+            .Ok(.Some(out)) => {
+                if cfg.to_stdout {
+                    match write_stdout_all(out) {
+                        .Ok(_) => {}
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("blood-bzip2: $msg")
+                            exit_code = 1u8
+                        }
+                    }
+                } else {
+                    let out_path_opt: Option<str> = match cfg.mode {
+                        .Compress => {
+                            let p: str = path.clone()
+                            p.push(".bz2")
+                            .Some(p)
+                        }
+                        .Decompress => strip_bz2_suffix(path),
+                        .Test => .None,
+                    }
+                    let .Some(out_path) = out_path_opt else {
+                        std.sys.Stdio.eprintln("blood-bzip2: can't guess original name for $path -- use -c")
+                        exit_code = 1u8
+                        i = i + 1u64
+                        continue
+                    }
+
+                    let exists: bool = (try std.sys.Fs.exists(out_path)).ok() ?? false
+                    if exists && !cfg.force {
+                        std.sys.Stdio.eprintln("blood-bzip2: output file $out_path already exists (use -f to overwrite)")
+                        exit_code = 1u8
+                        i = i + 1u64
+                        continue
+                    }
+
+                    let write_res = try std.sys.Fs.write(out_path, out)
+                    match write_res {
+                        .Ok(_) => {
+                            if !cfg.keep {
+                                let rm_res = try std.sys.Fs.remove(path)
+                                match rm_res {
+                                    .Ok(_) => {}
+                                    .Err(_) => {
+                                        std.sys.Stdio.eprintln("blood-bzip2: warning: could not remove $path")
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("blood-bzip2: failed to write output file $out_path")
+                            exit_code = 1u8
+                        }
+                    }
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                exit_code = 2u8
+            }
+        }
+        i = i + 1u64
+    }
+
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

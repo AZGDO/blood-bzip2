@@ -1,0 +1,6 @@
+/target
+/.blood
+/blood-bzip2
+*.bz2
+__pycache__/
+.DS_Store

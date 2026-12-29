@@ -1,0 +1,190 @@
+/// MSB-first bit-level I/O (`BitWriter` and `BitReader`) for the Bzip2 bitstream.
+namespace blood_bzip2.bitio
+
+pub struct BitWriter {
+    pub out: std.bytes.Bytes,
+    pub live: u64 = 0u64,
+    pub nbits: u32 = 0u32,
+}
+
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter {
+        out: std.bytes.Bytes.new(),
+        live: 0u64,
+        nbits: 0u32,
+    }
+}
+
+pub fn BitWriter.with_capacity(cap: u64) -> BitWriter {
+    BitWriter {
+        out: std.bytes.Bytes.with_capacity(cap),
+        live: 0u64,
+        nbits: 0u32,
+    }
+}
+
+/// Write the lowest `n` bits (1..=32) of `val`, MSB first.
+@inline(always)
+@overflow(wrap)
+pub fn BitWriter.write_bits(mut w: BitWriter, n: u32, val: u32) {
+    if n == 0u32 {
+        return
+    }
+    let mask: u64 = if n == 32u32 {
+        0xffffffffu64
+    } else {
+        (1u64 << n.to_u64()) - 1u64
+    }
+    w.live = (w.live << n.to_u64()) | (val.to_u64() & mask)
+    w.nbits = w.nbits + n
+    while w.nbits >= 8u32 {
+        w.nbits = w.nbits - 8u32
+        let b: u8 = ((w.live >> w.nbits.to_u64()) & 0xffu64).to_u8()
+        w.out.push_byte(b)
+    }
+}
+
+@inline(always)
+pub fn BitWriter.write_bit(mut w: BitWriter, bit: u32) {
+    w.write_bits(1u32, bit & 1u32)
+}
+
+@inline(always)
+pub fn BitWriter.write_u8(mut w: BitWriter, v: u8) {
+    w.write_bits(8u32, v.to_u32())
+}
+
+@inline(always)
+pub fn BitWriter.write_u24(mut w: BitWriter, v: u32) {
+    w.write_bits(24u32, v)
+}
+
+@inline(always)
+pub fn BitWriter.write_u32(mut w: BitWriter, v: u32) {
+    w.write_bits(32u32, v)
+}
+
+/// Write a 48-bit magic value as 6 MSB-first bytes.
+pub fn BitWriter.write_u48(mut w: BitWriter, hi24: u32, lo24: u32) {
+    w.write_bits(24u32, hi24)
+    w.write_bits(24u32, lo24)
+}
+
+/// Flush any remaining buffered bits padded with trailing zero bits to a byte boundary.
+@overflow(wrap)
+pub fn BitWriter.flush(mut w: BitWriter) {
+    if w.nbits > 0u32 {
+        let shift: u64 = (8u32 - w.nbits).to_u64()
+        let b: u8 = ((w.live << shift) & 0xffu64).to_u8()
+        w.out.push_byte(b)
+        w.nbits = 0u32
+        w.live = 0u64
+    }
+}
+
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    let bw = move w
+    bw.flush()
+    std.bytes.Bytes.into_vec(move bw.out)
+}
+
+/// Zero-copy MSB-first bit reader cursor over an external `[u8]` slice.
+@derive(Copy, Eq)
+pub struct BitReader {
+    pub pos: u64 = 0u64,
+    pub live: u64 = 0u64,
+    pub nbits: u32 = 0u32,
+}
+
+pub fn BitReader.new() -> BitReader {
+    BitReader { pos: 0u64, live: 0u64, nbits: 0u32 }
+}
+
+/// Refill the 64-bit buffer up to 56 bits from `data` while bytes remain.
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.refill(mut r: BitReader, data: [u8]) {
+    let len: u64 = data.len()
+    while r.nbits <= 56u32 && r.pos < len {
+        r.live = (r.live << 8u64) | data[r.pos].to_u64()
+        r.pos = r.pos + 1u64
+        r.nbits = r.nbits + 8u32
+    }
+}
+
+/// Read `n` bits (1..=32) MSB-first. Returns `Option.None` on unexpected EOF.
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.read_bits(mut r: BitReader, data: [u8], n: u32) -> Option<u32> {
+    if n == 0u32 {
+        return .Some(0u32)
+    }
+    if r.nbits < n {
+        r.refill(data)
+        if r.nbits < n {
+            return .None
+        }
+    }
+    r.nbits = r.nbits - n
+    let mask: u64 = if n == 32u32 {
+        0xffffffffu64
+    } else {
+        (1u64 << n.to_u64()) - 1u64
+    }
+    let val: u32 = ((r.live >> r.nbits.to_u64()) & mask).to_u32()
+    .Some(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.read_bit(mut r: BitReader, data: [u8]) -> Option<u32> {
+    if r.nbits == 0u32 {
+        r.refill(data)
+        if r.nbits == 0u32 {
+            return .None
+        }
+    }
+    r.nbits = r.nbits - 1u32
+    .Some(((r.live >> r.nbits.to_u64()) & 1u64).to_u32())
+}
+
+/// Peek the next `n` bits (1..=32) without consuming them, if at least `n` bits are available.
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.peek_bits(mut r: BitReader, data: [u8], n: u32) -> Option<u32> {
+    if r.nbits < n {
+        r.refill(data)
+        if r.nbits < n {
+            return .None
+        }
+    }
+    let shift: u64 = (r.nbits - n).to_u64()
+    let mask: u64 = if n == 32u32 {
+        0xffffffffu64
+    } else {
+        (1u64 << n.to_u64()) - 1u64
+    }
+    .Some(((r.live >> shift) & mask).to_u32())
+}
+
+/// Drop `n` already-buffered bits (`n <= r.nbits`).
+@inline(always)
+@overflow(wrap)
+pub fn BitReader.consume(mut r: BitReader, n: u32) {
+    r.nbits = r.nbits - n
+}
+
+/// Discard padding bits (0..7) to reach the next byte boundary while preserving
+/// any unread whole bytes already prefetched into `r.live` (critical for concatenated streams).
+@overflow(wrap)
+pub fn BitReader.align_byte(mut r: BitReader) {
+    let whole_bytes: u64 = (r.nbits >> 3u32).to_u64()
+    r.pos = r.pos - whole_bytes
+    r.nbits = 0u32
+    r.live = 0u64
+}
+
+/// Return true if at exact byte-aligned EOF (no buffered bits and no unread bytes).
+pub fn BitReader.is_eof(r: BitReader, data: [u8]) -> bool {
+    r.nbits == 0u32 && r.pos >= data.len()
+}

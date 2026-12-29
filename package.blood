@@ -1,0 +1,7 @@
+/// blood-bzip2: Pure-Blood Bzip2 compressor & decompressor (BWT + MTF + RLE1/RLE2 + Multi-Table Canonical Huffman + CRC32).
+Package {
+    name: "blood_bzip2"
+    version: "0.1.0"
+    src: "src"
+    entry: "blood_bzip2.main"
+}

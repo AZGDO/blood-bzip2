@@ -1,0 +1,728 @@
+/// MTF + bijective base-2 RLE2 (RUNA/RUNB) + Multi-Table Canonical Huffman
+/// coding and fast 10-bit lookup-table decoding for Bzip2.
+namespace blood_bzip2.huffman
+
+pub const MAX_ALPHA_SIZE: u64 = 258u64
+pub const MAX_CODE_LEN_ENC: u32 = 17u32
+pub const MAX_CODE_LEN_DEC: u32 = 20u32
+pub const MAX_GROUPS: u64 = 6u64
+pub const GROUP_SIZE: u64 = 50u64
+pub const FAST_BITS: u32 = 10u32
+pub const FAST_SIZE: u64 = 1024u64
+
+pub struct MtfEncoded {
+    pub syms: Vec<u16>,
+    pub freq: [u32; 258],
+    pub in_use: [bool; 256],
+    pub n_in_use: u64,
+    pub alpha_size: u64,
+}
+
+/// Apply Move-To-Front transform + RUNA/RUNB bijective base-2 zero-run encoding to BWT `last_col`.
+@overflow(wrap)
+pub fn mtf_rle2_encode(last_col: [u8]) -> MtfEncoded {
+    let in_use: [bool; 256] = [false; 256]
+    let n: u64 = last_col.len()
+    let i: u64 = 0u64
+    while i < n {
+        in_use[last_col[i].to_u64()] = true
+        i = i + 1u64
+    }
+
+    let unseq_to_seq: [u8; 256] = [0u8; 256]
+    let n_in_use: u64 = 0u64
+    let b: u64 = 0u64
+    while b < 256u64 {
+        if in_use[b] {
+            unseq_to_seq[b] = n_in_use.to_u8()
+            n_in_use = n_in_use + 1u64
+        }
+        b = b + 1u64
+    }
+
+    let eob: u16 = (n_in_use + 1u64).to_u16()
+    let alpha_size: u64 = n_in_use + 2u64
+
+    let yy: [u8; 256] = [0u8; 256]
+    let k: u64 = 0u64
+    while k < n_in_use {
+        yy[k] = k.to_u8()
+        k = k + 1u64
+    }
+
+    let syms: Vec<u16> = Vec.with_capacity<u16>(n / 2u64 + 16u64)
+    let freq: [u32; 258] = [0u32; 258]
+    let z_pend: u32 = 0u32
+
+    let idx: u64 = 0u64
+    while idx < n {
+        let ll: u8 = unseq_to_seq[last_col[idx].to_u64()]
+        if yy[0u64] == ll {
+            z_pend = z_pend + 1u32
+        } else {
+            if z_pend > 0u32 {
+                let z: u32 = z_pend - 1u32
+                while true {
+                    if (z & 1u32) == 0u32 {
+                        syms.push(0u16)
+                        freq[0u64] = freq[0u64] + 1u32
+                    } else {
+                        syms.push(1u16)
+                        freq[1u64] = freq[1u64] + 1u32
+                    }
+                    if z < 2u32 {
+                        break
+                    }
+                    z = (z - 2u32) >> 1u32
+                }
+                z_pend = 0u32
+            }
+
+            // Move-to-front shift
+            let prev: u8 = yy[0u64]
+            let j: u64 = 1u64
+            while true {
+                let cur: u8 = yy[j]
+                yy[j] = prev
+                if cur == ll {
+                    break
+                }
+                prev = cur
+                j = j + 1u64
+            }
+            yy[0u64] = ll
+
+            let sym: u16 = (j + 1u64).to_u16()
+            syms.push(sym)
+            freq[sym.to_u64()] = freq[sym.to_u64()] + 1u32
+        }
+        idx = idx + 1u64
+    }
+
+    if z_pend > 0u32 {
+        let z: u32 = z_pend - 1u32
+        while true {
+            if (z & 1u32) == 0u32 {
+                syms.push(0u16)
+                freq[0u64] = freq[0u64] + 1u32
+            } else {
+                syms.push(1u16)
+                freq[1u64] = freq[1u64] + 1u32
+            }
+            if z < 2u32 {
+                break
+            }
+            z = (z - 2u32) >> 1u32
+        }
+    }
+
+    syms.push(eob)
+    freq[eob.to_u64()] = freq[eob.to_u64()] + 1u32
+
+    MtfEncoded {
+        syms,
+        freq,
+        in_use,
+        n_in_use,
+        alpha_size,
+    }
+}
+
+/// Build length-limited canonical Huffman code lengths (`<= max_len`) from symbol frequencies.
+/// Exact reconstruction of `BZ2_hbMakeCodeLengths` (`libbz2.1.dylib @ 0x41c0`).
+@overflow(wrap)
+pub fn hb_make_code_lengths(freq: [u32; 258], alpha_size: u64, max_len: u32) -> [u8; 258] {
+    let lens: [u8; 258] = [0u8; 258]
+    let weight: [u32; 520] = [0u32; 520]
+    let parent: [i32; 520] = [0i32; 520]
+    let heap: [u32; 520] = [0u32; 520]
+
+    let i: u64 = 0u64
+    while i < alpha_size {
+        let f: u32 = if freq[i] == 0u32 { 1u32 } else { freq[i] }
+        weight[i + 1u64] = f << 8u32
+        i = i + 1u64
+    }
+
+    while true {
+        let n_nodes: u64 = alpha_size
+        let n_heap: u64 = 0u64
+        heap[0u64] = 0u32
+        weight[0u64] = 0u32
+        parent[0u64] = -2i32
+
+        let k: u64 = 1u64
+        while k <= alpha_size {
+            parent[k] = -1i32
+            n_heap = n_heap + 1u64
+            heap[n_heap] = k.to_u32()
+            // UPHEAP
+            let zz: u64 = n_heap
+            let tmp: u32 = heap[zz]
+            while weight[tmp.to_u64()] < weight[heap[zz >> 1u64].to_u64()] {
+                heap[zz] = heap[zz >> 1u64]
+                zz = zz >> 1u64
+            }
+            heap[zz] = tmp
+            k = k + 1u64
+        }
+
+        while n_heap > 1u64 {
+            // POP n1
+            let n1: u64 = heap[1u64].to_u64()
+            heap[1u64] = heap[n_heap]
+            n_heap = n_heap - 1u64
+            let zz1: u64 = 1u64
+            let tmp1: u32 = heap[1u64]
+            while true {
+                let yy: u64 = zz1 << 1u64
+                if yy > n_heap {
+                    break
+                }
+                if yy < n_heap && weight[heap[yy + 1u64].to_u64()] < weight[heap[yy].to_u64()] {
+                    yy = yy + 1u64
+                }
+                if weight[tmp1.to_u64()] < weight[heap[yy].to_u64()] {
+                    break
+                }
+                heap[zz1] = heap[yy]
+                zz1 = yy
+            }
+            heap[zz1] = tmp1
+
+            // POP n2
+            let n2: u64 = heap[1u64].to_u64()
+            heap[1u64] = heap[n_heap]
+            n_heap = n_heap - 1u64
+            let zz2: u64 = 1u64
+            let tmp2: u32 = heap[1u64]
+            while true {
+                let yy: u64 = zz2 << 1u64
+                if yy > n_heap {
+                    break
+                }
+                if yy < n_heap && weight[heap[yy + 1u64].to_u64()] < weight[heap[yy].to_u64()] {
+                    yy = yy + 1u64
+                }
+                if weight[tmp2.to_u64()] < weight[heap[yy].to_u64()] {
+                    break
+                }
+                heap[zz2] = heap[yy]
+                zz2 = yy
+            }
+            heap[zz2] = tmp2
+
+            n_nodes = n_nodes + 1u64
+            parent[n1] = n_nodes.to_i32()
+            parent[n2] = n_nodes.to_i32()
+            parent[n_nodes] = -1i32
+
+            let w1: u32 = weight[n1] & 0xffffff00u32
+            let w2: u32 = weight[n2] & 0xffffff00u32
+            let d1: u32 = weight[n1] & 0xffu32
+            let d2: u32 = weight[n2] & 0xffu32
+            let dmax: u32 = if d1 > d2 { d1 } else { d2 }
+            weight[n_nodes] = (w1 + w2) | (1u32 + dmax)
+
+            n_heap = n_heap + 1u64
+            heap[n_heap] = n_nodes.to_u32()
+            // UPHEAP
+            let zz3: u64 = n_heap
+            let tmp3: u32 = heap[zz3]
+            while weight[tmp3.to_u64()] < weight[heap[zz3 >> 1u64].to_u64()] {
+                heap[zz3] = heap[zz3 >> 1u64]
+                zz3 = zz3 >> 1u64
+            }
+            heap[zz3] = tmp3
+        }
+
+        let too_long: bool = false
+        let s: u64 = 1u64
+        while s <= alpha_size {
+            let depth: u32 = 0u32
+            let cur: u64 = s
+            while parent[cur] >= 0i32 {
+                cur = parent[cur].to_u64()
+                depth = depth + 1u32
+            }
+            lens[s - 1u64] = depth.to_u8()
+            if depth > max_len {
+                too_long = true
+            }
+            s = s + 1u64
+        }
+
+        if !too_long {
+            break
+        }
+
+        let r: u64 = 1u64
+        while r <= alpha_size {
+            let j: u32 = weight[r] >> 8u32
+            j = 1u32 + (j >> 1u32)
+            weight[r] = j << 8u32
+            r = r + 1u64
+        }
+    }
+
+    lens
+}
+
+/// Assign canonical MSB-first Huffman bit codes from lengths.
+/// Exact reconstruction of `BZ2_hbAssignCodes` (`libbz2.1.dylib @ 0x46c4`).
+@overflow(wrap)
+pub fn hb_assign_codes(lens: [u8; 258], alpha_size: u64) -> [u32; 258] {
+    let min_len: u8 = 32u8
+    let max_len: u8 = 0u8
+    let i: u64 = 0u64
+    while i < alpha_size {
+        if lens[i] < min_len {
+            min_len = lens[i]
+        }
+        if lens[i] > max_len {
+            max_len = lens[i]
+        }
+        i = i + 1u64
+    }
+
+    let codes: [u32; 258] = [0u32; 258]
+    let vec: u32 = 0u32
+    let n: u8 = min_len
+    while n <= max_len {
+        let s: u64 = 0u64
+        while s < alpha_size {
+            if lens[s] == n {
+                codes[s] = vec
+                vec = vec + 1u32
+            }
+            s = s + 1u64
+        }
+        vec = vec << 1u32
+        n = n + 1u8
+    }
+    codes
+}
+
+/// Write a complete compressed block body (symbol bitmap + multi-table Huffman + coded symbols)
+/// into `bw`. Exact reconstruction of `sendMTFValues` (`libbz2.1.dylib @ 0x56dc`).
+@overflow(wrap)
+pub fn encode_mtf_block(
+    mut bw: blood_bzip2.bitio.BitWriter,
+    mtf: MtfEncoded,
+) {
+    let alpha_size: u64 = mtf.alpha_size
+    let n_mtf: u64 = mtf.syms.len()
+
+    // 1. Write 16x16 symbol presence bitmap
+    let in_use_16: [bool; 16] = [false; 16]
+    let g: u64 = 0u64
+    while g < 16u64 {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            if mtf.in_use[g * 16u64 + j] {
+                in_use_16[g] = true
+            }
+            j = j + 1u64
+        }
+        g = g + 1u64
+    }
+
+    let mask16: u32 = 0u32
+    let g1: u64 = 0u64
+    while g1 < 16u64 {
+        mask16 = mask16 << 1u32
+        if in_use_16[g1] {
+            mask16 = mask16 | 1u32
+        }
+        g1 = g1 + 1u64
+    }
+    bw.write_bits(16u32, mask16)
+
+    let g2: u64 = 0u64
+    while g2 < 16u64 {
+        if in_use_16[g2] {
+            let submask: u32 = 0u32
+            let j: u64 = 0u64
+            while j < 16u64 {
+                submask = submask << 1u32
+                if mtf.in_use[g2 * 16u64 + j] {
+                    submask = submask | 1u32
+                }
+                j = j + 1u64
+            }
+            bw.write_bits(16u32, submask)
+        }
+        g2 = g2 + 1u64
+    }
+
+    // 2. Choose number of Huffman coding tables (always 2..=6)
+    let n_groups: u64 = if n_mtf < 200u64 {
+        2u64
+    } else if n_mtf < 600u64 {
+        3u64
+    } else if n_mtf < 1200u64 {
+        4u64
+    } else if n_mtf < 2400u64 {
+        5u64
+    } else {
+        6u64
+    }
+
+    let n_selectors: u64 = (n_mtf + GROUP_SIZE - 1u64) / GROUP_SIZE
+
+    // 3. Initial frequency-balanced table seed (matches libbz2 BZ_LESSER_ICOST / BZ_GREATER_ICOST)
+    let lens: [[u8; 258]; 6] = [[15u8; 258]; 6]
+    let n_part: u64 = n_groups
+    let rem_f: u64 = n_mtf
+    let gs_init: u64 = 0u64
+    while n_part > 0u64 {
+        let t_freq: u64 = rem_f / n_part
+        let ge_init: u64 = gs_init
+        let a_freq: u64 = 0u64
+        while a_freq < t_freq && ge_init < alpha_size {
+            a_freq = a_freq + mtf.freq[ge_init].to_u64()
+            ge_init = ge_init + 1u64
+        }
+        if ge_init > gs_init + 1u64 && n_part != n_groups && n_part != 1u64 && (((n_groups - n_part) & 1u64) == 1u64) {
+            ge_init = ge_init - 1u64
+            a_freq = a_freq - mtf.freq[ge_init].to_u64()
+        }
+        let t_idx: u64 = n_part - 1u64
+        let v: u64 = 0u64
+        while v < alpha_size {
+            if v >= gs_init && v < ge_init {
+                lens[t_idx][v] = 0u8
+            } else {
+                lens[t_idx][v] = 15u8
+            }
+            v = v + 1u64
+        }
+        n_part = n_part - 1u64
+        gs_init = ge_init
+        rem_f = rem_f - a_freq
+    }
+
+    // 4. Iterative multi-table clustering (4 iterations)
+    let selectors: Vec<u8> = Vec.filled<u8>(n_selectors, 0u8)
+    let iter: u64 = 0u64
+    while iter < 4u64 {
+        let rfreq: [[u32; 258]; 6] = [[0u32; 258]; 6]
+        let sel_idx: u64 = 0u64
+        let gs: u64 = 0u64
+        while gs < n_mtf {
+            let ge: u64 = gs + GROUP_SIZE
+            if ge > n_mtf {
+                ge = n_mtf
+            }
+
+            let best_t: u64 = 0u64
+            let best_cost: u32 = 0xffffffffu32
+            let t: u64 = 0u64
+            while t < n_groups {
+                let cost: u32 = 0u32
+                let p: u64 = gs
+                while p < ge {
+                    cost = cost + lens[t][mtf.syms[p].to_u64()].to_u32()
+                    p = p + 1u64
+                }
+                if cost < best_cost {
+                    best_cost = cost
+                    best_t = t
+                }
+                t = t + 1u64
+            }
+
+            selectors[sel_idx] = best_t.to_u8()
+            let p2: u64 = gs
+            while p2 < ge {
+                let sym_idx: u64 = mtf.syms[p2].to_u64()
+                rfreq[best_t][sym_idx] = rfreq[best_t][sym_idx] + 1u32
+                p2 = p2 + 1u64
+            }
+
+            sel_idx = sel_idx + 1u64
+            gs = ge
+        }
+
+        let t2: u64 = 0u64
+        while t2 < n_groups {
+            lens[t2] = hb_make_code_lengths(rfreq[t2], alpha_size, MAX_CODE_LEN_ENC)
+            t2 = t2 + 1u64
+        }
+        iter = iter + 1u64
+    }
+
+    // Final selector pass against final code lengths so every 50-symbol group picks the optimal table
+    let sel_final: u64 = 0u64
+    let gs_f: u64 = 0u64
+    while gs_f < n_mtf {
+        let ge_f: u64 = gs_f + GROUP_SIZE
+        if ge_f > n_mtf {
+            ge_f = n_mtf
+        }
+        let best_t: u64 = 0u64
+        let best_cost: u32 = 0xffffffffu32
+        let t: u64 = 0u64
+        while t < n_groups {
+            let cost: u32 = 0u32
+            let p: u64 = gs_f
+            while p < ge_f {
+                cost = cost + lens[t][mtf.syms[p].to_u64()].to_u32()
+                p = p + 1u64
+            }
+            if cost < best_cost {
+                best_cost = cost
+                best_t = t
+            }
+            t = t + 1u64
+        }
+        selectors[sel_final] = best_t.to_u8()
+        sel_final = sel_final + 1u64
+        gs_f = ge_f
+    }
+
+    // 5. Assign canonical Huffman codes for each table
+    let codes: [[u32; 258]; 6] = [[0u32; 258]; 6]
+    let tc: u64 = 0u64
+    while tc < n_groups {
+        codes[tc] = hb_assign_codes(lens[tc], alpha_size)
+        tc = tc + 1u64
+    }
+
+    // 6. Emit nGroups (3 bits) and nSelectors (15 bits)
+    bw.write_bits(3u32, n_groups.to_u32())
+    bw.write_bits(15u32, n_selectors.to_u32())
+
+    // 7. Emit MTF-encoded selectors in unary (j 1-bits followed by a 0-bit)
+    let pos: [u8; 6] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    let si: u64 = 0u64
+    while si < n_selectors {
+        let target: u8 = selectors[si]
+        let j: u64 = 0u64
+        let tmp: u8 = pos[0u64]
+        while target != tmp {
+            j = j + 1u64
+            let tmp2: u8 = tmp
+            tmp = pos[j]
+            pos[j] = tmp2
+        }
+        pos[0u64] = tmp
+
+        let ones: u64 = 0u64
+        while ones < j {
+            bw.write_bit(1u32)
+            ones = ones + 1u64
+        }
+        bw.write_bit(0u32)
+        si = si + 1u64
+    }
+
+    // 8. Emit delta-encoded code lengths for each table
+    let td: u64 = 0u64
+    while td < n_groups {
+        let curr: u32 = lens[td][0u64].to_u32()
+        bw.write_bits(5u32, curr)
+        let s: u64 = 0u64
+        while s < alpha_size {
+            let target: u32 = lens[td][s].to_u32()
+            while curr < target {
+                bw.write_bits(2u32, 2u32) // 10 -> +1
+                curr = curr + 1u32
+            }
+            while curr > target {
+                bw.write_bits(2u32, 3u32) // 11 -> -1
+                curr = curr - 1u32
+            }
+            bw.write_bit(0u32) // 0 -> done
+            s = s + 1u64
+        }
+        td = td + 1u64
+    }
+
+    // 9. Emit Huffman-coded MTF symbols (switching coding table every 50 symbols)
+    let sel_out: u64 = 0u64
+    let gs_out: u64 = 0u64
+    while gs_out < n_mtf {
+        let ge_out: u64 = gs_out + GROUP_SIZE
+        if ge_out > n_mtf {
+            ge_out = n_mtf
+        }
+        let tbl: u64 = selectors[sel_out].to_u64()
+        let p: u64 = gs_out
+        while p < ge_out {
+            let sym: u64 = mtf.syms[p].to_u64()
+            bw.write_bits(lens[tbl][sym].to_u32(), codes[tbl][sym])
+            p = p + 1u64
+        }
+        sel_out = sel_out + 1u64
+        gs_out = ge_out
+    }
+}
+
+/// Canonical Huffman decode table with 10-bit fast lookup acceleration.
+pub struct DecodeTable {
+    pub min_len: u32,
+    pub max_len: u32,
+    pub alpha_size: u64,
+    pub limit: [i64; 24],
+    pub base: [i64; 24],
+    pub perm: [u16; 258],
+    pub fast: [u16; 1024],
+}
+
+/// Build a validated canonical Huffman decode table (with 10-bit fast lookup).
+/// Returns `Option.None` if code lengths are out of range or oversubscribed.
+@overflow(wrap)
+pub fn build_decode_table(lens: [u8; 258], alpha_size: u64) -> Option<DecodeTable> {
+    if alpha_size == 0u64 || alpha_size > MAX_ALPHA_SIZE {
+        return .None
+    }
+
+    let min_len: u32 = 32u32
+    let max_len: u32 = 0u32
+    let counts: [u32; 24] = [0u32; 24]
+
+    let i: u64 = 0u64
+    while i < alpha_size {
+        let l: u32 = lens[i].to_u32()
+        if l < 1u32 || l > MAX_CODE_LEN_DEC {
+            return .None
+        }
+        if l < min_len {
+            min_len = l
+        }
+        if l > max_len {
+            max_len = l
+        }
+        counts[l.to_u64()] = counts[l.to_u64()] + 1u32
+        i = i + 1u64
+    }
+
+    // Kraft inequality validation: reject oversubscribed trees
+    let kraft: u64 = 0u64
+    let kl: u32 = min_len
+    while kl <= max_len {
+        let shift: u64 = (MAX_CODE_LEN_DEC - kl).to_u64()
+        kraft = kraft + (counts[kl.to_u64()].to_u64() << shift)
+        kl = kl + 1u32
+    }
+    if kraft == 0u64 || kraft > (1u64 << MAX_CODE_LEN_DEC.to_u64()) {
+        return .None
+    }
+
+    // Build symbol permutation sorted by (length, symbol)
+    let perm: [u16; 258] = [0u16; 258]
+    let pp: u64 = 0u64
+    let pl: u32 = min_len
+    while pl <= max_len {
+        let s: u64 = 0u64
+        while s < alpha_size {
+            if lens[s].to_u32() == pl {
+                perm[pp] = s.to_u16()
+                pp = pp + 1u64
+            }
+            s = s + 1u64
+        }
+        pl = pl + 1u32
+    }
+
+    let limit: [i64; 24] = [-1i64; 24]
+    let base: [i64; 24] = [0i64; 24]
+    let fast: [u16; 1024] = [0u16; 1024]
+
+    let code: i64 = 0i64
+    let idx: i64 = 0i64
+    let l: u32 = min_len
+    while l <= max_len {
+        let cnt: i64 = counts[l.to_u64()].to_i64()
+        if cnt > 0i64 {
+            base[l.to_u64()] = code - idx
+            limit[l.to_u64()] = code + cnt - 1i64
+            if l <= FAST_BITS {
+                let pad: u32 = FAST_BITS - l
+                let fill_cnt: u64 = 1u64 << pad.to_u64()
+                let k: i64 = 0i64
+                while k < cnt {
+                    let sym: u16 = perm[(idx + k).to_u64()]
+                    let entry: u16 = (sym << 4u16) | l.to_u16()
+                    let prefix: u64 = ((code + k).to_u64()) << pad.to_u64()
+                    let f: u64 = 0u64
+                    while f < fill_cnt {
+                        fast[prefix + f] = entry
+                        f = f + 1u64
+                    }
+                    k = k + 1i64
+                }
+            }
+            code = code + cnt
+            idx = idx + cnt
+        } else {
+            limit[l.to_u64()] = -1i64
+            base[l.to_u64()] = 0i64
+        }
+        code = code << 1i64
+        l = l + 1u32
+    }
+
+    .Some(DecodeTable {
+        min_len,
+        max_len,
+        alpha_size,
+        limit,
+        base,
+        perm,
+        fast,
+    })
+}
+
+@derive(Copy, Eq)
+pub enum DecodeSymResult {
+    Sym(u32),
+    Eof,
+    InvalidCode,
+}
+
+/// Decode one canonical Huffman symbol using the 10-bit fast path with exact fallback.
+@inline(always)
+@overflow(wrap)
+pub fn decode_symbol(
+    tbl: DecodeTable,
+    mut br: blood_bzip2.bitio.BitReader,
+    data: [u8],
+) -> DecodeSymResult {
+    if br.nbits < FAST_BITS {
+        br.refill(data)
+    }
+    if br.nbits >= FAST_BITS {
+        let peek10: u64 = (br.live >> (br.nbits - FAST_BITS).to_u64()) & 0x3ffu64
+        let entry: u16 = tbl.fast[peek10]
+        if entry != 0u16 {
+            let bitlen: u32 = (entry & 0xfu16).to_u32()
+            br.nbits = br.nbits - bitlen
+            return .Sym((entry >> 4u16).to_u32())
+        }
+    }
+
+    let zn: u32 = tbl.min_len
+    let z0_opt = br.read_bits(data, zn)
+    let .Some(z0) = z0_opt else {
+        return .Eof
+    }
+    let zvec: i64 = z0.to_i64()
+    while zvec > tbl.limit[zn.to_u64()] {
+        zn = zn + 1u32
+        if zn > tbl.max_len {
+            return .InvalidCode
+        }
+        let bit_opt = br.read_bit(data)
+        let .Some(bit) = bit_opt else {
+            return .Eof
+        }
+        zvec = (zvec << 1i64) | bit.to_i64()
+    }
+    let pidx: i64 = zvec - tbl.base[zn.to_u64()]
+    if pidx < 0i64 || pidx.to_u64() >= tbl.alpha_size {
+        return .InvalidCode
+    }
+    .Sym(tbl.perm[pidx.to_u64()].to_u32())
+}
